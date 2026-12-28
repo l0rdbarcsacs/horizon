@@ -1,0 +1,13 @@
+HORIZON star atlas (crates/optics/src/stars.bin, also embedded in the renderer)
+
+Derived from the HYG Star Database v4.1 by David Nash / Astronexus:
+https://github.com/astronexus/HYG-Database/tree/main/hyg
+
+The source catalogue and this adapted star atlas are licensed under Creative
+Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0):
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Changes by HORIZON: excluded the Sun, projected J2000 positions onto a
+1280 x 640 equirectangular sky, converted apparent magnitudes and B-V colour
+indices to linear RGB, accumulated angular point-spread profiles and encoded
+the result as a packed HDR texture. This notice applies to the star atlas.

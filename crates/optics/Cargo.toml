@@ -1,0 +1,15 @@
+[package]
+name = "horizon-optics"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(target_arch = "spirv")'.dependencies]
+spirv-std = "0.11"
+
+[target.'cfg(not(target_arch = "spirv"))'.dependencies]
+spirv-std = { version = "0.11", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+horizon-physics = { path = "../physics" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

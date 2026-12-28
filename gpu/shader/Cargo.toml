@@ -1,0 +1,21 @@
+[package]
+name = "horizon-shader"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["dylib"]
+
+[features]
+compute = []
+
+[dependencies]
+horizon-optics = { path = "../../crates/optics" }
+spirv-std = "=0.11.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

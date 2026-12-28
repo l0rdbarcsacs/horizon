@@ -1,0 +1,652 @@
+use crate::{experiments, output::Perf};
+use horizon_physics::{
+    horizon, isco, lapse,
+    ray::{trace, Trace},
+    Camera,
+};
+use serde::Serialize;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::fmt::Write;
+use web_sys::UrlSearchParams;
+
+const MARGIN: f64 = 0.05;
+const MAX_RADIUS: f64 = 120.0;
+const MAX_QUERY_BYTES: usize = 8192;
+const SPEEDS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
+
+#[derive(Clone, Debug, Serialize)]
+pub struct State {
+    pub cam: Camera,
+    pub mass: f64,
+    pub mode: String,
+    pub time: f64,
+    pub proper: f64,
+    pub reference_radius: f64,
+    pub playing: bool,
+    pub speed: f64,
+    pub exposure: f32,
+    pub disk: u32,
+    pub scientific: bool,
+    pub quality: u32,
+    pub experiment: usize,
+    pub observer: String,
+    pub rotation: f64,
+    pub selected: Option<[f64; 2]>,
+    pub trace: Option<Trace>,
+    pub perf: Perf,
+    // A seek restores the launch event, not just the displayed clocks.
+    pub(crate) launch: Option<Camera>,
+    #[serde(skip)]
+    pub(crate) time_error: f64,
+    #[serde(skip)]
+    pub(crate) auto_flash_fov: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            cam: Camera::default(),
+            mass: 4e6,
+            mode: "flight".into(),
+            time: 0.0,
+            proper: 0.0,
+            reference_radius: 12.0,
+            playing: true,
+            speed: 1.0,
+            exposure: 1.0,
+            disk: 1,
+            scientific: false,
+            quality: 1,
+            experiment: 1,
+            observer: "zamo".into(),
+            rotation: 0.0,
+            selected: None,
+            trace: None,
+            perf: Perf::default(),
+            launch: None,
+            time_error: 0.0,
+            auto_flash_fov: false,
+        }
+    }
+}
+
+fn number(value: &str) -> Option<f64> {
+    if value.len() > 64 {
+        return None;
+    }
+    value.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
+fn experiment_id(value: &str) -> Option<usize> {
+    if value == "photon-ring" {
+        return Some(14);
+    }
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|id| (1..=15).contains(id))
+}
+
+fn wrap(angle: f64) -> f64 {
+    if angle.abs() <= PI {
+        angle
+    } else {
+        (angle + PI).rem_euclid(TAU) - PI
+    }
+}
+
+// Boyer-Lindquist metric functions on the observer's cone of constant theta.
+struct Frame {
+    sigma: f64,
+    delta: f64,
+    area: f64,
+    dragging: f64,
+}
+
+impl Frame {
+    fn at(r: f64, a: f64, sin2: f64) -> Self {
+        let b = r * r + a * a;
+        let sigma = b - a * a * sin2;
+        let delta = b - 2.0 * r;
+        let area = b * b - delta * a * a * sin2;
+        Self {
+            sigma,
+            delta,
+            area,
+            dragging: 2.0 * a * r / area,
+        }
+    }
+}
+
+// E = 1, L_z = Q = 0: rain from rest at infinity. In this congruence
+// dτ/dt = α² and dφ/dt = ω, including inside the stationary limit.
+fn fall_step(r: f64, a: f64, sin2: f64, dt: f64) -> [f64; 3] {
+    let rate = |x: f64| {
+        let f = Frame::at(x, a, sin2);
+        let potential = 2.0 * x * (x * x + a * a);
+        [
+            -potential.sqrt() * f.delta / f.area,
+            f.dragging,
+            f.delta * f.sigma / f.area,
+        ]
+    };
+    let k1 = rate(r);
+    let k2 = rate(r + 0.5 * dt * k1[0]);
+    let k3 = rate(r + 0.5 * dt * k2[0]);
+    let k4 = rate(r + dt * k3[0]);
+    std::array::from_fn(|i| dt * (k1[i] + 2.0 * (k2[i] + k3[i]) + k4[i]) / 6.0)
+}
+
+// A reversible optical zoom bounded by the same stops as the lens control.
+fn zoom(fov: f64, gain: f64) -> f64 {
+    let low = 1.0_f64.to_radians();
+    let high = 170.0_f64.to_radians();
+    let x = (fov - low) / (high - low);
+    low + (high - low) * x * gain / (1.0 + x * (gain - 1.0))
+}
+
+impl State {
+    pub fn from_url() -> Self {
+        let Some(window) = web_sys::window() else {
+            return Self::default();
+        };
+        let location = window.location();
+        let Ok(query) = location.search() else {
+            return Self::default();
+        };
+        // Ignore oversized queries as a whole, retaining the path's default mode.
+        let search = if query.len() <= MAX_QUERY_BYTES {
+            &query
+        } else {
+            ""
+        };
+        let Ok(params) = UrlSearchParams::new_with_str(search) else {
+            return Self::default();
+        };
+        let mut s = Self::default();
+        let experiment = params.get("experiment").as_deref().and_then(experiment_id);
+        let mode = params.get("mode");
+        if let Some(id) = experiment {
+            s.experiment = id;
+        }
+        if location
+            .pathname()
+            .is_ok_and(|path| path.trim_end_matches('/') == "/lab")
+        {
+            s.set("mode", "lab");
+        }
+        if let Some(mode) = mode.as_deref() {
+            s.set("mode", mode);
+        } else if experiment.is_some() {
+            s.set("mode", "experiments");
+        }
+
+        // URL order must not affect presets, radius bounds, or the launch frame.
+        // A link carries both the visible controls and the original motion keys.
+        for key in [
+            "metric",
+            "spin",
+            "observer",
+            "radius",
+            "inclination",
+            "azimuth",
+            "yaw",
+            "pitch",
+            "fov",
+            "mass",
+            "reference_radius",
+            "exposure",
+            "disk",
+            "scientific",
+            "quality",
+            "rotation",
+            "speed",
+        ] {
+            if let Some(value) = params.get(key) {
+                s.set(key, &value);
+            }
+        }
+        // Launch keys only have meaning on the corresponding trajectory.
+        let fall = s.observer == "fall";
+        let cinema = s.mode == "cinema";
+        for (start, key, active) in [
+            ("r0", "radius", fall),
+            ("phi0", "azimuth", fall || s.angular_rate() != 0.0),
+            ("yaw0", "yaw", cinema),
+            ("fov0", "fov", cinema),
+        ] {
+            if active {
+                if let Some(value) = params.get(start) {
+                    s.set(key, &value);
+                }
+            }
+        }
+        // Seeking integrates the clock from the launch event. A separately
+        // supplied proper time could describe a completely different observer.
+        for key in ["time", "playing"] {
+            if let Some(value) = params.get(key) {
+                s.set(key, &value);
+            }
+        }
+        let value = |key| params.get(key).as_deref().and_then(number);
+        if let (Some(u), Some(v)) = (value("u"), value("v")) {
+            if u.abs() <= 32.0 && v.abs() <= 1.0 {
+                s.selected = Some([u, v]);
+                s.trace = Some(trace(&s.cam, u, v));
+                s.playing = false;
+            }
+        }
+        s
+    }
+
+    pub fn url(&self) -> String {
+        let base = web_sys::window()
+            .and_then(|w| {
+                let location = w.location();
+                let path = if location.pathname().ok()?.trim_end_matches('/') == "/lab" {
+                    "/lab"
+                } else {
+                    "/"
+                };
+                Some(format!("{}{path}", location.origin().ok()?))
+            })
+            .unwrap_or_else(|| "https://horizon.cerberus.cl/".into());
+        let c = self.cam;
+        // All string controls are drawn from closed enums; no original query,
+        // fragment, credentials or arbitrary parameter values are propagated.
+        let mut url = format!(
+             "{base}?mode={}&experiment={}&metric={}&spin={}&mass={}&observer={}&radius={}&inclination={}&azimuth={}&yaw={}&pitch={}&reference_radius={}&exposure={}&disk={}&scientific={}&quality={}&rotation={}&speed={}&time={}&playing={}",
+             self.mode, self.experiment, if c.spin == 0.0 { "schwarzschild" } else { "kerr" },
+             c.spin, self.mass, self.observer, c.radius, c.inclination.to_degrees(),
+             wrap(c.azimuth).to_degrees(), c.yaw.to_degrees(), c.pitch.to_degrees(),
+             self.reference_radius, self.exposure, self.disk, u8::from(self.scientific),
+             self.quality, self.rotation, self.speed, self.time, u8::from(self.playing),
+         );
+        // Fit the default flash view to the recipient's screen, but preserve
+        // the exact lens behind a picked ray or a manually framed shot.
+        if !self.auto_flash_fov || self.selected.is_some() {
+            let _ = write!(url, "&fov={}", c.fov.to_degrees());
+        }
+        if let Some(start) = self.launch {
+            if self.observer == "fall" {
+                let _ = write!(url, "&r0={}", start.radius);
+            }
+            let phi0 = if self.observer == "fall" {
+                start.azimuth
+            } else {
+                wrap(c.azimuth - self.angular_rate() * self.time)
+            };
+            if phi0 != c.azimuth {
+                let _ = write!(url, "&phi0={}", phi0.to_degrees());
+            }
+            if self.mode == "cinema" {
+                let _ = write!(
+                    url,
+                    "&yaw0={}&fov0={}",
+                    start.yaw.to_degrees(),
+                    start.fov.to_degrees()
+                );
+            }
+        }
+        if let Some([u, v]) = self.selected {
+            let _ = write!(url, "&u={u}&v={v}");
+        }
+        url
+    }
+
+    /// Elapsed proper time of a comparison ZAMO on the equatorial plane, in t_g.
+    pub fn reference(&self) -> f64 {
+        self.time
+            * lapse(&Camera {
+                spin: self.cam.spin,
+                radius: self.reference_radius,
+                inclination: FRAC_PI_2,
+                ..Camera::default()
+            })
+    }
+
+    fn invalidate(&mut self) {
+        self.selected = None;
+        self.trace = None;
+    }
+
+    fn reset_clocks(&mut self) {
+        self.time = 0.0;
+        self.time_error = 0.0;
+        self.proper = 0.0;
+        self.launch = None;
+    }
+
+    fn sync_observer(&mut self) {
+        let c = &mut self.cam;
+        let a = c.spin;
+        let floor = horizon(a) + MARGIN;
+        self.reference_radius = self.reference_radius.clamp(floor, MAX_RADIUS);
+        let orbit = self.observer == "orbit";
+        c.radius = c
+            .radius
+            .clamp(if orbit { isco(a) } else { floor }, MAX_RADIUS);
+        let r = c.radius;
+        let sin = c.inclination.sin();
+        let f = Frame::at(r, a, sin * sin);
+        c.radial = if self.observer == "fall" {
+            -(2.0 * r * (r * r + a * a) / f.area).sqrt()
+        } else {
+            0.0
+        };
+        // Keplerian Ω is geodesic on the equator; elsewhere the observer
+        // maintains latitude under thrust. Convert Ω to physical ZAMO speed.
+        c.velocity = if orbit {
+            let omega = 1.0 / (r * r.sqrt() + a);
+            (omega - f.dragging) * f.area * sin / (f.sigma * f.delta.sqrt())
+        } else {
+            0.0
+        };
+    }
+
+    fn angular_rate(&self) -> f64 {
+        let r = self.cam.radius;
+        let a = self.cam.spin;
+        if self.observer == "orbit" {
+            1.0 / (r * r.sqrt() + a)
+        } else if a == 0.0 {
+            0.0
+        } else {
+            Frame::at(r, a, self.cam.inclination.sin().powi(2)).dragging
+        }
+    }
+
+    fn reframe(&mut self) {
+        self.invalidate();
+        self.sync_observer();
+        if self.time == 0.0 || self.observer == "fall" {
+            // A new drop needs an unambiguous launch radius.
+            self.reset_clocks();
+            return;
+        }
+        // A drag through stationary configurations changes the experiment's
+        // geometry, not the playhead. Recover the corresponding launch frame.
+        let (pan, gain) = self.lens(self.time);
+        self.proper = self.time * lapse(&self.cam);
+        self.launch = Some(Camera {
+            azimuth: wrap(self.cam.azimuth - self.angular_rate() * self.time),
+            yaw: wrap(self.cam.yaw - pan),
+            fov: zoom(self.cam.fov, gain.recip()),
+            ..self.cam
+        });
+    }
+
+    fn preset(&mut self, id: usize) {
+        self.invalidate();
+        self.reset_clocks();
+        self.mode = "experiments".into();
+        self.experiment = id;
+        experiments::preset(self, id);
+        self.sync_observer();
+    }
+
+    fn change_mode(&mut self, mode: &str) {
+        if self.mode == mode && mode != "experiments" {
+            return;
+        }
+        // Do not carry a specialized vacuum/flash setup into a new flight.
+        if self.mode == "experiments"
+            && matches!(mode, "flight" | "cinema" | "observatory" | "benchmark")
+        {
+            self.cam = Camera::default();
+            self.observer = "zamo".into();
+            self.disk = 1;
+            self.speed = 1.0;
+            self.scientific = false;
+        }
+        match mode {
+            "experiments" => return self.preset(self.experiment),
+            "cinema" => {
+                self.observer = "orbit".into();
+                self.sync_observer();
+                // Aim at the aberrated inward direction in the moving tetrad.
+                self.cam.yaw = self.cam.velocity.asin();
+                self.cam.pitch = 0.0;
+                self.scientific = false;
+                self.quality = 2;
+                self.playing = true;
+            }
+            "observatory" | "benchmark" => {
+                self.observer = "zamo".into();
+                self.sync_observer();
+                self.playing = mode == "observatory";
+            }
+            "flight" | "lab" => self.playing = mode == "flight",
+            _ => return,
+        }
+        self.invalidate();
+        self.reset_clocks();
+        self.auto_flash_fov = false;
+        self.mode = mode.into();
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        // Links, shortcuts and panel controls all pass through the same gate.
+        if self.mode == "experiments" && !experiments::allows(self.experiment, key, value) {
+            return;
+        }
+        match key {
+            "mode" => return self.change_mode(value),
+            "experiment" => {
+                if let Some(id) = experiment_id(value) {
+                    self.preset(id);
+                }
+                return;
+            }
+            "observer" => {
+                if matches!(value, "zamo" | "orbit" | "fall") && value != self.observer {
+                    self.observer = value.into();
+                    self.invalidate();
+                    self.reset_clocks();
+                    self.sync_observer();
+                }
+                return;
+            }
+            "metric" => {
+                match value {
+                    "kerr" if self.cam.spin == 0.0 => self.set("spin", "0.9"),
+                    "schwarzschild" => self.set("spin", "0"),
+                    _ => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(x) = number(value) else { return };
+        match key {
+            "mass" => self.mass = x.clamp(1.0, 1e11),
+            "reference_radius" => {
+                self.reference_radius = x.clamp(horizon(self.cam.spin) + MARGIN, MAX_RADIUS)
+            }
+            "rotation" => self.rotation = x.clamp(-180.0, 180.0),
+            "exposure" => self.exposure = x.clamp(0.05, 8.0) as f32,
+            "disk" => self.disk = x.round().clamp(0.0, 2.0) as u32,
+            "scientific" => self.scientific = x >= 0.5,
+            "quality" => self.quality = x.round().clamp(0.0, 2.0) as u32,
+            "speed" => {
+                let speed = x.clamp(SPEEDS[0], SPEEDS[SPEEDS.len() - 1]);
+                self.speed = SPEEDS
+                    .into_iter()
+                    .min_by(|a, b| (a - speed).abs().total_cmp(&(b - speed).abs()))
+                    .unwrap_or(1.0);
+            }
+            "playing" => self.playing = x >= 0.5,
+            "time" => {
+                self.playing = false;
+                self.seek(x.clamp(0.0, experiments::duration(self)));
+            }
+            "spin" | "radius" | "inclination" => {
+                match key {
+                    "spin" => self.cam.spin = x.clamp(-0.998, 0.998),
+                    "radius" => {
+                        self.cam.radius = match (self.mode.as_str(), self.experiment) {
+                            ("experiments", 4) => x.max(3.0),
+                            ("experiments", 12) => x.max(6.0),
+                            _ => x,
+                        };
+                    }
+                    _ => self.cam.inclination = x.clamp(1.0, 179.0).to_radians(),
+                }
+                self.reframe();
+            }
+            "aim" if self.mode == "experiments" => {
+                // Preset impact parameters describe both angles of the center
+                // ray, even after the user has looked up or down.
+                self.set("pitch", if self.experiment == 6 { "-6.5" } else { "0" });
+                self.set("yaw", value);
+            }
+            "azimuth" | "yaw" | "pitch" | "fov" => {
+                let old = self.cam;
+                let (pan, gain) = self.lens(self.time);
+                let start = self.launch.get_or_insert(old);
+                match key {
+                    "azimuth" => {
+                        self.cam.azimuth = x.clamp(-180.0, 180.0).to_radians();
+                        start.azimuth = wrap(start.azimuth + self.cam.azimuth - old.azimuth);
+                    }
+                    "yaw" => {
+                        self.cam.yaw = x.clamp(-180.0, 180.0).to_radians();
+                        start.yaw = wrap(self.cam.yaw - pan);
+                    }
+                    "pitch" => {
+                        self.cam.pitch = x.clamp(-89.0, 89.0).to_radians();
+                        start.pitch = self.cam.pitch;
+                    }
+                    _ => {
+                        self.auto_flash_fov = false;
+                        self.cam.fov = x.clamp(1.0, 170.0).to_radians();
+                        start.fov = zoom(self.cam.fov, gain.recip());
+                    }
+                }
+                self.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    fn lens(&self, time: f64) -> (f64, f64) {
+        if self.mode != "cinema" {
+            return (0.0, 1.0);
+        }
+        let phase = TAU * time / experiments::duration(self);
+        // Pan and optical zoom ride the physical worldline, not a fictitious
+        // radial translation with no corresponding velocity or time dilation.
+        (0.08 * phase.sin(), 0.8 + 0.2 * phase.cos())
+    }
+
+    fn fall(&mut self, target: f64) {
+        let a = self.cam.spin;
+        let floor = horizon(a) + MARGIN;
+        let sin2 = self.cam.inclination.sin().powi(2);
+        let mut remaining = target - self.time;
+        while remaining > 0.0 {
+            let r = self.cam.radius;
+            let mut dt = remaining.min(1.0 / 16.0);
+            let mut step = fall_step(r, a, sin2, dt);
+            let stop = r + step[0] <= floor;
+            if stop {
+                // Localize the last exterior event instead of continuing the
+                // clock at a clamped radius with a nonzero inward velocity.
+                let mut lo = 0.0;
+                let mut hi = dt;
+                for _ in 0..40 {
+                    let mid = (lo + hi) * 0.5;
+                    if r + fall_step(r, a, sin2, mid)[0] > floor {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                dt = lo;
+                step = fall_step(r, a, sin2, dt);
+            }
+            self.cam.radius = if stop { floor } else { r + step[0] };
+            self.cam.azimuth = wrap(self.cam.azimuth + step[1]);
+            self.proper += step[2];
+            remaining -= dt;
+            if stop {
+                self.playing = false;
+                break;
+            }
+        }
+        self.time = target - remaining;
+        self.sync_observer();
+    }
+
+    fn advance(&mut self, target: f64) {
+        let start = *self.launch.get_or_insert(self.cam);
+        let old = self.cam;
+        if self.observer == "fall" {
+            self.fall(target);
+        } else {
+            self.cam.azimuth = wrap(start.azimuth + self.angular_rate() * target);
+            self.proper = target * lapse(&self.cam);
+            self.time = target;
+        }
+        if self.mode == "cinema" {
+            let (pan, gain) = self.lens(self.time);
+            self.cam.yaw = wrap(start.yaw + pan);
+            self.cam.fov = zoom(start.fov, gain);
+        }
+        if old.radius != self.cam.radius
+            || old.azimuth != self.cam.azimuth
+            || old.yaw != self.cam.yaw
+            || old.fov != self.cam.fov
+        {
+            self.invalidate();
+        }
+    }
+
+    fn seek(&mut self, target: f64) {
+        if let Some(start) = self.launch {
+            if self.time != target
+                && (self.observer != "zamo" || self.cam.spin != 0.0 || self.mode == "cinema")
+            {
+                self.invalidate();
+            }
+            self.cam = start;
+        }
+        self.time = 0.0;
+        self.proper = 0.0;
+        self.time_error = 0.0;
+        self.advance(target);
+    }
+
+    pub fn tick(&mut self, seconds: f64) {
+        let dt = seconds * self.speed;
+        if !self.playing || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let duration = experiments::duration(self);
+        if self.time >= duration
+            || (self.observer == "fall" && self.cam.radius <= horizon(self.cam.spin) + MARGIN)
+        {
+            self.seek(0.0);
+        }
+        // Compensated time accumulation; neither high playback rates nor
+        // missed frames discard elapsed time or quantize motion to frames.
+        let increment = dt - self.time_error;
+        let target = self.time + increment;
+        self.time_error = (target - self.time) - increment;
+        if target < duration {
+            self.advance(target);
+        } else if self.mode == "experiments" || self.mode == "cinema" {
+            let phase = target.rem_euclid(duration);
+            if self.mode == "cinema" && self.observer != "fall" {
+                // The lens repeats, but the orbital phase must not jump at a cut.
+                let angle = (target - phase) * self.angular_rate();
+                let start = self.launch.get_or_insert(self.cam);
+                start.azimuth = wrap(start.azimuth + angle);
+            }
+            self.seek(phase);
+        } else {
+            self.advance(duration);
+            self.playing = false;
+        }
+    }
+}

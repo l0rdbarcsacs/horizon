@@ -1,0 +1,31 @@
+trunk-version = "^0.22.2"
+
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "./"
+filehash = true
+locked = true
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8137
+no_spa = true
+
+[serve.headers]
+Cross-Origin-Opener-Policy = "same-origin"
+Cross-Origin-Embedder-Policy = "require-corp"
+Cross-Origin-Resource-Policy = "same-origin"
+
+[tools]
+wasm_bindgen = "0.2.130"
+
+# Workers reads _headers only at the root of the finished asset bundle.
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["-c", 'mv "$TRUNK_STAGING_DIR/static/_headers" "$TRUNK_STAGING_DIR/_headers"']
+
+[hooks.windows]
+command = "cmd"
+command_arguments = ["/C", 'move /Y "%TRUNK_STAGING_DIR%\static\_headers" "%TRUNK_STAGING_DIR%\_headers"']

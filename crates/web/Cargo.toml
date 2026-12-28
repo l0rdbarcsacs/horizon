@@ -1,0 +1,37 @@
+[package]
+name = "horizon-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "horizon-web"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+horizon-physics.workspace = true
+horizon-optics.workspace = true
+bytemuck.workspace = true
+console_error_panic_hook = "0.1.7"
+exr = { version = "1", default-features = false }
+js-sys = "=0.3.107"
+leptos = { version = "=0.8.23", default-features = false, features = ["csr"] }
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+wgpu = { version = "=26.0.1", default-features = false, features = ["std", "webgl", "webgpu", "wgsl"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.web-sys]
+version = "=0.3.107"
+features = [
+    "console", "Window", "Document", "Navigator", "Location", "Url", "UrlSearchParams",
+    "Performance", "MediaQueryList", "ResizeObserver",
+    "Element", "Node", "NodeList", "DomRect", "DomRectReadOnly", "DomTokenList",
+    "HtmlElement", "HtmlAnchorElement", "HtmlDialogElement", "HtmlInputElement", "HtmlSelectElement",
+    "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent",
+    "Blob", "BlobPropertyBag", "Clipboard",
+    "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "WebGl2RenderingContext",
+]

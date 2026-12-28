@@ -1,0 +1,21 @@
+[package]
+name = "horizon-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "horizon-cli"
+path = "src/main.rs"
+
+[dependencies]
+horizon-physics.workspace = true
+horizon-reference.workspace = true
+horizon-optics.workspace = true
+clap = { version = "4", features = ["derive"] }
+exr = "1"
+png.workspace = true
+rayon = "1"
+serde.workspace = true
+serde_json.workspace = true

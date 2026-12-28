@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/physics",
+    "crates/reference",
+    "crates/optics",
+    "crates/web",
+    "crates/cli",
+]
+exclude = ["gpu/compiler", "gpu/shader"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+publish = false
+
+[workspace.dependencies]
+horizon-physics = { path = "crates/physics" }
+horizon-reference = { path = "crates/reference" }
+horizon-optics = { path = "crates/optics" }
+bytemuck = { version = "1", features = ["derive"] }
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 8
+strip = "debuginfo"

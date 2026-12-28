@@ -1,0 +1,18 @@
+# Cargo workspaces (including the isolated shader tools) and web output
+target/
+build/
+dist/
+tmp/
+*.tmp
+*.rs.bk
+
+# Local development and deployment state
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+node_modules/
+*.log
+.DS_Store

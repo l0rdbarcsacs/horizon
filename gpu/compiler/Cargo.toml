@@ -1,0 +1,15 @@
+[package]
+name = "horizon-shader-compiler"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+spirv-builder = { version = "=0.11.0", default-features = false, features = ["use-installed-tools"] }
+naga = { version = "=26.0.0", features = ["wgsl-in"] }
+
+[profile.dev]
+debug = 0

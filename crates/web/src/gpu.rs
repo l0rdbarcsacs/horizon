@@ -1,0 +1,851 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock, Weak,
+};
+
+use horizon_optics::{catalog, Params};
+use js_sys::{Function, Object, Promise, Reflect};
+use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+use web_sys::{Event, EventTarget, HtmlCanvasElement, UrlSearchParams, WebGl2RenderingContext};
+use wgpu::util::{DeviceExt, TextureDataOrder};
+use wgpu::{self as gpu, BindingResource, TextureFormat, TextureUsages, TextureView};
+
+const HISTORY: TextureFormat = TextureFormat::Rgba16Float;
+const UNIFORM_SIZE: u64 = size_of::<Params>() as u64;
+const TILE: u32 = 8;
+
+pub struct Renderer {
+    surface: gpu::Surface<'static>,
+    config: gpu::SurfaceConfiguration,
+    device: gpu::Device,
+    queue: gpu::Queue,
+    gl: Option<WebGl2RenderingContext>,
+    failure: Arc<OnceLock<String>>,
+    _events: DeviceEvents,
+    software_busy: Option<Arc<AtomicBool>>,
+    max_dimension: u32,
+    uniform: gpu::Buffer,
+    stars: TextureView,
+    map: Transfer,
+    shade: Kernel,
+    accumulate: Kernel,
+    targets: Option<Targets>,
+    previous: Option<Params>,
+    samples: usize,
+}
+
+struct Kernel<P = gpu::RenderPipeline> {
+    layout: gpu::BindGroupLayout,
+    pipeline: P,
+}
+
+enum Transfer {
+    Compute(Kernel<gpu::ComputePipeline>),
+    Fragment {
+        kernel: Kernel,
+        format: TextureFormat,
+    },
+}
+
+struct Targets {
+    rays: [TextureView; 2],
+    map_group: gpu::BindGroup,
+    shade_group: gpu::BindGroup,
+    history: Option<[History; 2]>,
+}
+
+struct History {
+    view: TextureView,
+    read_group: gpu::BindGroup,
+}
+
+fn fail(weak: &Weak<OnceLock<String>>, message: String) {
+    if weak
+        .upgrade()
+        .is_some_and(|state| state.set(message).is_ok())
+    {
+        // Errors can arrive inside draw(). Never re-enter a borrowed controller,
+        // and never wake it for a renderer it has already replaced.
+        let weak = weak.clone();
+        spawn_local(async move {
+            if weak.upgrade().is_some() {
+                crate::controller::request_frame();
+            }
+        });
+    }
+}
+
+struct DeviceEvents {
+    target: EventTarget,
+    kind: &'static str,
+    callback: Closure<dyn Fn(Event)>,
+}
+
+impl DeviceEvents {
+    fn listen(
+        target: EventTarget,
+        kind: &'static str,
+        failure: Weak<OnceLock<String>>,
+    ) -> Result<Self, String> {
+        let callback = Closure::<dyn Fn(Event)>::new(move |event: Event| {
+            let message = if kind == "webglcontextlost" {
+                "WebGL2 context lost".to_owned()
+            } else {
+                property(&event, "error")
+                    .and_then(|error| property(&error, "message"))
+                    .and_then(|value| value.as_string())
+                    .unwrap_or_else(|| "Uncaptured WebGPU error".to_owned())
+            };
+            fail(&failure, message);
+        });
+        target
+            .add_event_listener_with_callback(kind, callback.as_ref().unchecked_ref())
+            .map_err(|_| format!("Cannot listen for {kind}"))?;
+        Ok(Self {
+            target,
+            kind,
+            callback,
+        })
+    }
+
+    fn webgpu(canvas: &HtmlCanvasElement, failure: Weak<OnceLock<String>>) -> Result<Self, String> {
+        let context = canvas
+            .get_context("webgpu")
+            .ok()
+            .flatten()
+            .ok_or("WebGPU context unavailable")?;
+        let device = property(&context, "getConfiguration")
+            .and_then(|get| get.dyn_into::<Function>().ok())
+            .and_then(|get| get.call0(&context).ok())
+            .and_then(|config| property(&config, "device"))
+            .and_then(|device| device.dyn_into::<EventTarget>().ok())
+            .ok_or("Cannot inspect the configured WebGPU device")?;
+        let lost = property(&device, "lost")
+            .and_then(|value| value.dyn_into::<Promise>().ok())
+            .ok_or("WebGPU device loss reporting unavailable")?;
+        // wgpu 26 drops its JS lost callback immediately and forgets the
+        // uncaptured-error closure. Own the listener and await the device's
+        // promise directly, without retaining the device in the future.
+        let events = Self::listen(device, "uncapturederror", failure.clone())?;
+        spawn_local(async move {
+            let message = match JsFuture::from(lost).await {
+                Ok(info) => {
+                    let field = |key| property(&info, key).and_then(|value| value.as_string());
+                    let reason = field("reason").unwrap_or_else(|| "unknown".to_owned());
+                    let detail = field("message").unwrap_or_default();
+                    format!("WebGPU device lost ({reason}): {detail}")
+                }
+                Err(err) => format!("WebGPU device loss notification failed: {err:?}"),
+            };
+            fail(&failure, message);
+        });
+        Ok(events)
+    }
+}
+
+impl Drop for DeviceEvents {
+    fn drop(&mut self) {
+        let _ = self
+            .target
+            .remove_event_listener_with_callback(self.kind, self.callback.as_ref().unchecked_ref());
+    }
+}
+
+fn property(obj: &JsValue, key: &str) -> Option<JsValue> {
+    Reflect::get(obj, &key.into()).ok()
+}
+
+// wgpu 26 reports DeviceType::Other on the browser backend. Check the browser's
+// public fallback flag before choosing software WebGPU over hardware WebGL2.
+async fn accelerated_webgpu() -> Option<bool> {
+    let window = web_sys::window()?;
+    let api = property(&window.navigator(), "gpu")?;
+    let request = property(&api, "requestAdapter")?
+        .dyn_into::<Function>()
+        .ok()?;
+    let options = Object::new();
+    Reflect::set(
+        &options,
+        &"powerPreference".into(),
+        &"high-performance".into(),
+    )
+    .ok()?;
+    let promise = request
+        .call1(&api, &options)
+        .ok()?
+        .dyn_into::<Promise>()
+        .ok()?;
+    let adapter = JsFuture::from(promise).await.ok()?;
+    let fallback = |obj: &JsValue| property(obj, "isFallbackAdapter")?.as_bool();
+    let info = property(&adapter, "info")?;
+    if property(&info, "architecture")
+        .and_then(|value| value.as_string())
+        .is_some_and(|arch| arch.eq_ignore_ascii_case("swiftshader"))
+    {
+        return Some(false);
+    }
+    Some(!fallback(&info).or_else(|| fallback(&adapter))?)
+}
+
+pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, String> {
+    let software = !webgl && !accelerated_webgpu().await.unwrap_or(false);
+    if software {
+        let requested = web_sys::window()
+            .and_then(|window| window.location().search().ok())
+            .and_then(|query| UrlSearchParams::new_with_str(&query).ok())
+            .and_then(|query| query.get("engine"));
+        if requested.as_deref() != Some("webgpu") {
+            return Err("No accelerated WebGPU adapter reported".into());
+        }
+    }
+    let instance = gpu::Instance::new(&gpu::InstanceDescriptor {
+        backends: if webgl {
+            gpu::Backends::GL
+        } else {
+            gpu::Backends::BROWSER_WEBGPU
+        },
+        ..Default::default()
+    });
+    let surface = instance
+        .create_surface(gpu::SurfaceTarget::Canvas(canvas.clone()))
+        .map_err(|err| err.to_string())?;
+    // Reuse wgpu's context: on WebGL, surface acquisition alone does not detect loss.
+    let gl = if webgl {
+        Some(
+            canvas
+                .get_context("webgl2")
+                .ok()
+                .flatten()
+                .and_then(|ctx| ctx.dyn_into::<WebGl2RenderingContext>().ok())
+                .ok_or("WebGL2 context unavailable")?,
+        )
+    } else {
+        None
+    };
+    let adapter = instance
+        .request_adapter(&gpu::RequestAdapterOptions {
+            power_preference: gpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let limits = adapter.limits();
+    let render = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING;
+    let usages = |format| adapter.get_texture_format_features(format).allowed_usages;
+    if limits.max_color_attachments < 2
+        || limits.max_color_attachment_bytes_per_sample < 16
+        || limits.max_sampled_textures_per_shader_stage < 4
+        || !usages(HISTORY).contains(render)
+    {
+        return Err("Floating-point render targets unavailable".into());
+    }
+    let rgba32 = usages(TextureFormat::Rgba32Float);
+    let fragment_format =
+        if limits.max_color_attachment_bytes_per_sample >= 32 && rgba32.contains(render) {
+            TextureFormat::Rgba32Float
+        } else {
+            HISTORY
+        };
+    let max_dimension = limits.max_texture_dimension_2d;
+    let groups = max_dimension.div_ceil(TILE);
+    let can_compute = !webgl
+        && adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(gpu::DownlevelFlags::COMPUTE_SHADERS)
+        && rgba32.contains(TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING)
+        && limits.max_storage_textures_per_shader_stage >= 2
+        && limits.max_compute_invocations_per_workgroup >= TILE * TILE
+        && limits.max_compute_workgroup_size_x >= TILE
+        && limits.max_compute_workgroup_size_y >= TILE
+        && limits.max_compute_workgroup_size_z >= 1
+        && limits.max_compute_workgroups_per_dimension >= groups;
+    // The shader already encodes sRGB. An sRGB view would encode it a second time.
+    let format = surface
+        .get_capabilities(&adapter)
+        .formats
+        .into_iter()
+        .find(|f| matches!(f, TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm))
+        .ok_or("Canvas requires an unsupported color encoding")?;
+    let mut required_limits = gpu::Limits::downlevel_webgl2_defaults();
+    required_limits.max_texture_dimension_2d = max_dimension;
+    required_limits.max_color_attachments = 2;
+    required_limits.max_color_attachment_bytes_per_sample =
+        if fragment_format == HISTORY { 16 } else { 32 };
+    if can_compute {
+        required_limits.max_storage_textures_per_shader_stage = 2;
+        required_limits.max_compute_invocations_per_workgroup = TILE * TILE;
+        required_limits.max_compute_workgroup_size_x = TILE;
+        required_limits.max_compute_workgroup_size_y = TILE;
+        required_limits.max_compute_workgroup_size_z = 1;
+        required_limits.max_compute_workgroups_per_dimension = groups;
+    }
+    let (device, queue) = adapter
+        .request_device(&gpu::DeviceDescriptor {
+            label: Some("HORIZON"),
+            required_limits: required_limits.using_alignment(limits),
+            ..Default::default()
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+
+    let failure = Arc::new(OnceLock::new());
+    let config = gpu::SurfaceConfiguration {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 1,
+        height: 1,
+        present_mode: gpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: gpu::CompositeAlphaMode::Opaque,
+        view_formats: Vec::new(),
+    };
+    let events = if webgl {
+        let errors = Arc::downgrade(&failure);
+        device.on_uncaptured_error(Box::new(move |err| fail(&errors, err.to_string())));
+        DeviceEvents::listen(canvas.into(), "webglcontextlost", Arc::downgrade(&failure))?
+    } else {
+        // getConfiguration() exposes the exact device selected by wgpu only
+        // after configure. Listen once, not on every subsequent canvas resize.
+        surface.configure(&device, &config);
+        DeviceEvents::webgpu(&canvas, Arc::downgrade(&failure))?
+    };
+
+    device.push_error_scope(gpu::ErrorFilter::Validation);
+    let shader = device.create_shader_module(gpu::include_wgsl!("horizon.wgsl"));
+    let uniform = device.create_buffer(&gpu::BufferDescriptor {
+        label: Some("Optics parameters"),
+        size: UNIFORM_SIZE,
+        usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let stars = device
+        .create_texture_with_data(
+            &queue,
+            &gpu::TextureDescriptor {
+                label: Some("HYG star catalog"),
+                size: gpu::Extent3d {
+                    width: catalog::WIDTH,
+                    height: catalog::HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: gpu::TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            TextureDataOrder::LayerMajor,
+            catalog::STARS,
+        )
+        .create_view(&Default::default());
+    let bindings = [
+        uniform_binding(gpu::ShaderStages::FRAGMENT),
+        texture_binding(1),
+        texture_binding(2),
+        texture_binding(3),
+        texture_binding(4),
+    ];
+    let compute = if can_compute {
+        compute_transfer(&device).await
+    } else {
+        None
+    };
+    let map = match compute {
+        Some(kernel) => Transfer::Compute(kernel),
+        None => Transfer::Fragment {
+            kernel: Kernel::new(
+                &device,
+                &shader,
+                "map",
+                &bindings[..1],
+                [fragment_format; 2],
+            ),
+            format: fragment_format,
+        },
+    };
+    let shade = Kernel::new(&device, &shader, "shade", &bindings[..4], [format]);
+    let accumulate = Kernel::new(&device, &shader, "accumulate", &bindings, [HISTORY, format]);
+    let renderer = Renderer {
+        surface,
+        config,
+        device,
+        queue,
+        gl,
+        failure,
+        _events: events,
+        software_busy: software.then(|| Arc::new(AtomicBool::new(false))),
+        max_dimension,
+        uniform,
+        stars,
+        map,
+        shade,
+        accumulate,
+        targets: None,
+        previous: None,
+        samples: 0,
+    };
+    if let Some(err) = renderer.device.pop_error_scope().await {
+        return Err(format!("Optics pipeline: {err}"));
+    }
+    renderer.check_device()?;
+    Ok(renderer)
+}
+
+fn uniform_binding(visibility: gpu::ShaderStages) -> gpu::BindGroupLayoutEntry {
+    gpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility,
+        ty: gpu::BindingType::Buffer {
+            ty: gpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: gpu::BufferSize::new(UNIFORM_SIZE),
+        },
+        count: None,
+    }
+}
+
+async fn compute_transfer(device: &gpu::Device) -> Option<Kernel<gpu::ComputePipeline>> {
+    // Isolate the optional shader from the enclosing, mandatory render scope.
+    device.push_error_scope(gpu::ErrorFilter::Validation);
+    let shader = device.create_shader_module(gpu::include_wgsl!("transfer.wgsl"));
+    let output = |binding| gpu::BindGroupLayoutEntry {
+        binding,
+        visibility: gpu::ShaderStages::COMPUTE,
+        ty: gpu::BindingType::StorageTexture {
+            access: gpu::StorageTextureAccess::WriteOnly,
+            format: TextureFormat::Rgba32Float,
+            view_dimension: gpu::TextureViewDimension::D2,
+        },
+        count: None,
+    };
+    let entry = "transfer_compute";
+    let (layout, pipeline_layout) = layouts(
+        device,
+        entry,
+        &[
+            uniform_binding(gpu::ShaderStages::COMPUTE),
+            output(1),
+            output(2),
+        ],
+    );
+    let pipeline = device.create_compute_pipeline(&gpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(err) = device.pop_error_scope().await {
+        web_sys::console::warn_1(&format!("WebGPU compute disabled: {err}").into());
+        return None;
+    }
+    Some(Kernel { layout, pipeline })
+}
+
+fn texture_binding(binding: u32) -> gpu::BindGroupLayoutEntry {
+    gpu::BindGroupLayoutEntry {
+        binding,
+        visibility: gpu::ShaderStages::FRAGMENT,
+        ty: gpu::BindingType::Texture {
+            sample_type: gpu::TextureSampleType::Float { filterable: false },
+            view_dimension: gpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn attachment(view: &TextureView) -> Option<gpu::RenderPassColorAttachment<'_>> {
+    Some(gpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: gpu::Operations {
+            load: gpu::LoadOp::Clear(gpu::Color::TRANSPARENT),
+            store: gpu::StoreOp::Store,
+        },
+    })
+}
+
+fn layouts(
+    device: &gpu::Device,
+    entry: &str,
+    entries: &[gpu::BindGroupLayoutEntry],
+) -> (gpu::BindGroupLayout, gpu::PipelineLayout) {
+    let layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+        label: Some(entry),
+        entries,
+    });
+    let pipeline_layout = device.create_pipeline_layout(&gpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    (layout, pipeline_layout)
+}
+
+impl Kernel {
+    fn new<const N: usize>(
+        device: &gpu::Device,
+        shader: &gpu::ShaderModule,
+        entry: &str,
+        entries: &[gpu::BindGroupLayoutEntry],
+        formats: [TextureFormat; N],
+    ) -> Self {
+        let (layout, pipeline_layout) = layouts(device, entry, entries);
+        let pipeline = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            vertex: gpu::VertexState {
+                module: shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(gpu::FragmentState {
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &formats.map(|format| {
+                    Some(gpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: gpu::ColorWrites::ALL,
+                    })
+                }),
+            }),
+            multiview: None,
+            cache: None,
+        });
+        Self { layout, pipeline }
+    }
+}
+
+impl<P> Kernel<P> {
+    fn bind<const N: usize>(
+        &self,
+        device: &gpu::Device,
+        resources: [BindingResource<'_>; N],
+    ) -> gpu::BindGroup {
+        let mut binding = 0;
+        let entries = resources.map(|resource| {
+            let entry = gpu::BindGroupEntry { binding, resource };
+            binding += 1;
+            entry
+        });
+        device.create_bind_group(&gpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.layout,
+            entries: &entries,
+        })
+    }
+}
+
+impl Kernel {
+    fn run<const N: usize>(
+        &self,
+        encoder: &mut gpu::CommandEncoder,
+        group: &gpu::BindGroup,
+        targets: [&TextureView; N],
+    ) {
+        let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+            color_attachments: &targets.map(attachment),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn target(
+    device: &gpu::Device,
+    config: &gpu::SurfaceConfiguration,
+    format: TextureFormat,
+    write_usage: TextureUsages,
+) -> TextureView {
+    device
+        .create_texture(&gpu::TextureDescriptor {
+            label: Some("Optics target"),
+            size: gpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: gpu::TextureDimension::D2,
+            format,
+            usage: write_usage | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+
+pub(crate) fn same_geometry(a: &Params, b: &Params) -> bool {
+    a.view.truncate() == b.view.truncate()
+        && a.hole == b.hole
+        && a.look == b.look
+        && a.disk.x == b.disk.x
+        && a.disk.y == b.disk.y
+        && a.disk.w == b.disk.w
+        && a.fx.y == b.fx.y
+        && a.fx.z == b.fx.z
+        && a.fx.w == b.fx.w
+}
+
+// Center, quincunx, then the edge midpoints of a 3x3 subpixel grid.
+const OFFSETS: [(i8, i8); 9] = [
+    (0, 0),
+    (1, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 0),
+    (-1, 0),
+    (0, 1),
+    (0, -1),
+];
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // Settle pending browser promises even when retiring a healthy device.
+        if self.gl.is_none() {
+            self.device.destroy();
+        }
+    }
+}
+
+impl Renderer {
+    pub(super) fn max_dimension(&self) -> u32 {
+        self.max_dimension
+    }
+
+    pub(super) fn software(&self) -> bool {
+        self.software_busy.is_some()
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.failure.get().is_none()
+            && self
+                .software_busy
+                .as_ref()
+                .is_some_and(|busy| busy.load(Ordering::Relaxed))
+    }
+
+    pub fn name(&self) -> &'static str {
+        if self.gl.is_some() {
+            "WebGL2"
+        } else if matches!(self.map, Transfer::Compute(_)) {
+            "WebGPU compute"
+        } else {
+            "WebGPU fragment"
+        }
+    }
+
+    pub fn needs_frame(&self) -> bool {
+        self.previous.as_ref().is_none_or(|p| {
+            let limit = if p.fx.y == 0.0 { 5 } else { OFFSETS.len() };
+            self.samples < limit
+        })
+    }
+
+    fn check_device(&self) -> Result<(), String> {
+        if let Some(err) = self.failure.get() {
+            return Err(err.clone());
+        }
+        if self
+            .gl
+            .as_ref()
+            .is_some_and(WebGl2RenderingContext::is_context_lost)
+        {
+            return Err("WebGL2 context lost".into());
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if width.max(height) > self.max_dimension {
+            return Err(format!(
+                "Canvas exceeds device limit of {} px",
+                self.max_dimension
+            ));
+        }
+        self.targets = None;
+        self.previous = None;
+        self.samples = 0;
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        let pair = |format, usage| -> [TextureView; 2] {
+            std::array::from_fn(|_| target(&self.device, &self.config, format, usage))
+        };
+        let uniform = self.uniform.as_entire_binding();
+        let (rays, map_group) = match &self.map {
+            Transfer::Compute(kernel) => {
+                let rays = pair(TextureFormat::Rgba32Float, TextureUsages::STORAGE_BINDING);
+                let group = kernel.bind(
+                    &self.device,
+                    [
+                        uniform,
+                        BindingResource::TextureView(&rays[0]),
+                        BindingResource::TextureView(&rays[1]),
+                    ],
+                );
+                (rays, group)
+            }
+            Transfer::Fragment { kernel, format } => (
+                pair(*format, TextureUsages::RENDER_ATTACHMENT),
+                kernel.bind(&self.device, [uniform]),
+            ),
+        };
+        let shade_group = self.shade.bind(
+            &self.device,
+            [
+                self.uniform.as_entire_binding(),
+                BindingResource::TextureView(&rays[0]),
+                BindingResource::TextureView(&rays[1]),
+                BindingResource::TextureView(&self.stars),
+            ],
+        );
+        self.targets = Some(Targets {
+            rays,
+            map_group,
+            shade_group,
+            history: None,
+        });
+        self.check_device()
+    }
+
+    pub fn draw(&mut self, p: &Params) -> Result<(), String> {
+        self.check_device()?;
+        let (width, height) = (p.view.x as u32, p.view.y as u32);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        if self.targets.is_none() || (width, height) != (self.config.width, self.config.height) {
+            self.resize(width, height)?;
+        }
+        let still = self
+            .previous
+            .as_ref()
+            .is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(p));
+        if still && !self.needs_frame() {
+            return Ok(());
+        }
+        let sample = if still { self.samples } else { 0 };
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(gpu::SurfaceError::Timeout) => {
+                self.previous = None;
+                self.samples = 0;
+                return Ok(());
+            }
+            Err(gpu::SurfaceError::Outdated | gpu::SurfaceError::Lost) => {
+                self.surface.configure(&self.device, &self.config);
+                self.surface
+                    .get_current_texture()
+                    .map_err(|err| err.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+        let display = frame.texture.create_view(&Default::default());
+        let targets = self.targets.as_mut().ok_or("Unconfigured optics targets")?;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut params = *p;
+        let (dx, dy) = OFFSETS[sample];
+        params.fx.z += f32::from(dx) / 3.0;
+        params.fx.w += f32::from(dy) / 3.0;
+        self.queue
+            .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+
+        // The previous map is off-center after the second accumulated sample.
+        // Restore it just once on resume; advancing disk time only needs shading.
+        let rays = &targets.rays;
+        if sample != 0
+            || self.samples > 1
+            || self
+                .previous
+                .as_ref()
+                .is_none_or(|old| !same_geometry(old, p))
+        {
+            match &self.map {
+                Transfer::Compute(kernel) => {
+                    let mut pass = encoder.begin_compute_pass(&gpu::ComputePassDescriptor {
+                        label: Some("Transfer map"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&kernel.pipeline);
+                    pass.set_bind_group(0, &targets.map_group, &[]);
+                    pass.dispatch_workgroups(width.div_ceil(TILE), height.div_ceil(TILE), 1);
+                }
+                Transfer::Fragment { kernel, .. } => {
+                    kernel.run(&mut encoder, &targets.map_group, [&rays[0], &rays[1]]);
+                }
+            }
+        }
+        if still {
+            let history = targets.history.get_or_insert_with(|| {
+                std::array::from_fn(|_| {
+                    let view = target(
+                        &self.device,
+                        &self.config,
+                        HISTORY,
+                        TextureUsages::RENDER_ATTACHMENT,
+                    );
+                    let read_group = self.accumulate.bind(
+                        &self.device,
+                        [
+                            self.uniform.as_entire_binding(),
+                            BindingResource::TextureView(&rays[0]),
+                            BindingResource::TextureView(&rays[1]),
+                            BindingResource::TextureView(&self.stars),
+                            BindingResource::TextureView(&view),
+                        ],
+                    );
+                    History { view, read_group }
+                })
+            });
+            // Alpha holds the running sample count; never mix times or cameras.
+            if sample == 0 {
+                let _clear = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                    label: Some("Reset radiance history"),
+                    color_attachments: &[attachment(&history[0].view)],
+                    ..Default::default()
+                });
+            }
+            let read = sample % 2;
+            self.accumulate.run(
+                &mut encoder,
+                &history[read].read_group,
+                [&history[1 - read].view, &display],
+            );
+        } else {
+            self.shade
+                .run(&mut encoder, &targets.shade_group, [&display]);
+        }
+        self.queue.submit([encoder.finish()]);
+        if let Some(busy) = &self.software_busy {
+            busy.store(true, Ordering::Relaxed);
+            let busy = Arc::downgrade(busy);
+            self.queue.on_submitted_work_done(move || {
+                if let Some(busy) = busy.upgrade() {
+                    busy.store(false, Ordering::Relaxed);
+                }
+            });
+        }
+        frame.present();
+        self.previous = Some(*p);
+        self.samples = if still { sample + 1 } else { 0 };
+        self.check_device()
+    }
+}

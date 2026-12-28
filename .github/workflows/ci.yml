@@ -1,0 +1,88 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_TERM_COLOR: always
+  TRUNK_VERSION: "0.22.2"
+  WASM_BINDGEN_VERSION: "0.2.130"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Require both checked-in shaders
+        run: |
+          test -s crates/web/src/horizon.wgsl
+          test -s crates/web/src/transfer.wgsl
+
+      - name: Install stable Rust and WebAssembly target
+        run: >-
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          --component rustfmt,clippy --target wasm32-unknown-unknown
+
+      - name: Check formatting and lint native and browser code
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p horizon-web --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Check standalone tools and test the sky baker
+        run: |
+          for manifest in tools/sky/Cargo.toml tools/smoke/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --all -- --check
+            cargo clippy --manifest-path "$manifest" --locked --all-targets -- -D warnings
+          done
+          cargo test --manifest-path tools/sky/Cargo.toml --locked
+
+      - name: Test workspace and run the reference flash experiment
+        run: |
+          cargo test --locked --workspace
+          cargo run --locked -p horizon-cli -- flash
+
+      - name: Cache pinned web tools
+        id: web-tools
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/trunk
+            ~/.cargo/bin/wasm-bindgen
+          key: web-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.TRUNK_VERSION }}-${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Install pinned web tools
+        if: steps.web-tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --version "=$TRUNK_VERSION" trunk
+          cargo install --locked --version "=$WASM_BINDGEN_VERSION" wasm-bindgen-cli
+
+      - name: Build release bundle
+        run: trunk build --release --locked
+
+      - name: Smoke check the static distribution
+        run: |
+          test -s dist/index.html
+          cmp static/_headers dist/_headers
+          for asset in dist/*.wasm dist/*.js dist/*.css; do
+            test -s "$asset"
+            grep -Fq "${asset##*/}" dist/index.html
+          done
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: horizon-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

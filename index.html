@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0e10">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Explore a black hole from a moving observer’s frame. Trace individual light rays, compare clocks and run gravitational lensing experiments in Horizon.">
+  <title>Horizon · Relativistic black hole simulator</title>
+  <link rel="icon" type="image/svg+xml" href="static/mark.svg">
+  <link rel="preload" href="static/space.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="static/mono.woff2" as="font" type="font/woff2" crossorigin>
+  <link data-trunk rel="css" href="style.css">
+  <link data-trunk rel="copy-dir" href="static">
+  <link data-trunk rel="rust" href="crates/web/Cargo.toml" data-bin="horizon-web">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <h1 class="brand"><img src="static/mark.svg" width="40" height="40" alt="">Horizon</h1>
+      <nav aria-label="Simulation modes" id="modes">
+        <button type="button" data-action="mode" data-value="flight">Flight</button>
+        <button type="button" data-action="mode" data-value="lab">Lab</button>
+        <button type="button" data-action="mode" data-value="cinema">Cinema</button>
+        <button type="button" data-action="mode" data-value="observatory" title="Observatory" aria-label="Observatory"><span class="full">Observatory</span><span class="short">Sky</span></button>
+        <button type="button" data-action="mode" data-value="experiments" title="Experiments" aria-label="Experiments"><span class="full">Experiments</span><span class="short">Expts</span></button>
+        <button type="button" data-action="mode" data-value="benchmark" title="Benchmark" aria-label="Benchmark"><span class="full">Benchmark</span><span class="short">Bench</span></button>
+      </nav>
+      <div class="utilities">
+        <button type="button" data-action="help" class="icon-button" title="Help and keyboard controls" aria-label="Help and keyboard controls" aria-haspopup="dialog" aria-controls="help-dialog">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.25"/><path d="M9.2 9a2.8 2.8 0 1 1 4.3 2.4c-1.1.7-1.5 1.1-1.5 2.3M12 17v-.3"/></svg>
+        </button>
+        <button type="button" data-action="share" class="icon-button" title="Copy a link to this view" aria-label="Share this view">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.25" cy="12" r="2.7"/><circle cx="18.5" cy="5" r="2.7"/><circle cx="18.5" cy="19" r="2.7"/><path d="m7.65 10.7 8.45-4.4m-8.45 7 8.45 4.4"/></svg>
+        </button>
+        <button type="button" data-action="export" class="export-button" title="Export an image or data" aria-label="Export" aria-haspopup="dialog" aria-controls="export-dialog">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>Export</span>
+        </button>
+        <button type="button" data-action="panel" id="panel-toggle" aria-controls="panel" aria-expanded="false" title="Toggle simulation controls">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.25"/><circle cx="15" cy="17" r="2.25"/></svg>
+          <span class="open-label">Controls</span><span class="close-label">Close</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="stage" aria-label="Black hole simulation">
+      <img class="poster" src="static/preview.webp" alt="" fetchpriority="high">
+      <canvas id="sky" tabindex="0" aria-describedby="stage-help" aria-label="Simulated view of light bent by a black hole">The black hole and its surroundings are rendered on a canvas. The instrument panel provides numerical readings.</canvas>
+      <div id="overlay" aria-hidden="true" inert></div>
+      <p class="sr-only" id="stage-help">Drag to orbit, pinch or scroll to zoom. Tap the image to inspect a ray, or press Enter to inspect the center. Use the arrow keys to look around and Space to pause or resume.</p>
+      <div class="hud">
+        <div class="telemetry">
+          <span id="readout"></span>
+          <span id="engine"></span>
+        </div>
+        <button type="button" id="inspect" data-action="inspect" title="Inspect a light ray in the image">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.4"/><path d="M12 1v6m0 10v6M1 12h6m10 0h6"/><circle cx="12" cy="12" r=".8" fill="currentColor" stroke="none"/></svg>
+          Inspect<span class="ray-label"> ray</span>
+        </button>
+      </div>
+    </main>
+
+    <aside id="panel" aria-label="Simulation controls and measurements" tabindex="0"></aside>
+
+    <footer class="transport" aria-label="Playback and time">
+      <div class="playback">
+        <button type="button" data-action="play" id="play" class="icon-button" title="Play or pause (Space)" aria-label="Pause">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+            <path class="pause-icon" d="M6 4h4v16H6zm8 0h4v16h-4z"/>
+            <path class="play-icon" d="m6 3 14 9-14 9Z"/>
+          </svg>
+        </button>
+        <button type="button" data-action="reset" id="reset" class="icon-button" title="Reset this mode" aria-label="Reset this mode">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M4 10a8.5 8.5 0 1 1 .6 6"/></svg>
+        </button>
+        <select id="speed" data-key="speed" aria-label="Playback speed" title="Playback speed">
+          <option value="0.1">0.1×</option>
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="5">5×</option>
+          <option value="10">10×</option>
+        </select>
+      </div>
+      <div class="time-scale">
+        <svg height="12" aria-hidden="true" focusable="false">
+          <defs>
+            <pattern id="minor-tick" width="2%" height="100%">
+              <path d="M.5 3v6" stroke="var(--control)"/>
+            </pattern>
+            <pattern id="major-tick" width="10%" height="100%">
+              <path d="M.5 0v12" stroke="var(--track)"/>
+            </pattern>
+          </defs>
+          <rect width="100%" height="12" fill="url(#minor-tick)"/>
+          <rect width="100%" height="12" fill="url(#major-tick)"/>
+          <line x1="100%" x2="100%" y2="12" stroke="var(--track)"/>
+        </svg>
+        <input type="range" id="timeline" data-key="time" min="0" max="120" value="0" step="0.01" aria-label="Coordinate time in gravitational time units" title="Seek in simulation time">
+      </div>
+      <dl class="clocks">
+        <div><dt>Coordinate<span> time</span></dt><dd id="clock">—</dd></div>
+        <div><dt>Proper<span> time</span></dt><dd id="proper">—</dd></div>
+      </dl>
+    </footer>
+
+    <dialog id="help-dialog" aria-labelledby="help-title">
+      <header class="dialog-bar">
+        <h2 id="help-title">Using Horizon</h2>
+        <button type="button" class="icon-button" data-action="close" aria-label="Close help" title="Close (Esc)" autofocus>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M5 19 19 5"/></svg>
+        </button>
+      </header>
+      <div class="dialog-content">
+        <p>Drag the image to orbit the black hole. Pinch or use the mouse wheel to zoom. Tap a point to pause and trace the light reaching you from that direction.</p>
+        <dl class="keymap">
+          <div><dt>Approach / recede</dt><dd><kbd>W</kbd><kbd>S</kbd></dd></div>
+          <div><dt>Orbit left / right</dt><dd><kbd>A</kbd><kbd>D</kbd></dd></div>
+          <div><dt>Look around</dt><dd><kbd>Arrow keys</kbd></dd></div>
+          <div><dt>Zoom in / out</dt><dd><kbd>+</kbd><kbd>−</kbd></dd></div>
+          <div><dt>Play / pause</dt><dd><kbd>Space</kbd></dd></div>
+          <div><dt>Inspect center of focused view</dt><dd><kbd>Enter</kbd></dd></div>
+        </dl>
+        <h3>Reading the image</h3>
+        <p>The dark shadow marks directions where light cannot escape. Gravity bends light from the far side of the disk into arcs above and below the hole. Motion shifts the light’s frequency and changes its brightness.</p>
+        <h3>Comparing clocks</h3>
+        <p>Coordinate time uses <var>t</var><sub>g</sub> = GM/c³. Proper time is what a clock moving with the observer measures. Both gravity and motion affect how fast it ticks.</p>
+        <p>Use <strong>Lab</strong> to study individual rays or <strong>Experiments</strong> to compare light paths in a preset scene. Share copies a link to the view.</p>
+        <h3>Source and star data</h3>
+        <p><a href="https://github.com/l0rdbarcsacs/horizon" target="_blank" rel="noopener noreferrer">Horizon source code on GitHub<span class="sr-only"> (opens in a new tab)</span></a></p>
+        <p>Horizon’s star atlas is adapted from the <a href="https://github.com/astronexus/HYG-Database/tree/main/hyg" target="_blank" rel="noopener noreferrer">HYG Star Database v4.1<span class="sr-only"> (opens in a new tab)</span></a> by David Nash / Astronexus. Both the catalog and the atlas are licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0<span class="sr-only"> (opens in a new tab)</span></a>.</p>
+      </div>
+    </dialog>
+
+    <dialog id="export-dialog" aria-labelledby="export-title">
+      <header class="dialog-bar">
+        <h2 id="export-title">Export</h2>
+        <button type="button" class="icon-button" data-action="close" aria-label="Close export" title="Close (Esc)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M5 19 19 5"/></svg>
+        </button>
+      </header>
+      <div class="dialog-content">
+        <p>Images contain the simulation without the controls. Pause first to pick a specific moment.</p>
+        <div class="formats">
+          <button type="button" data-action="png" autofocus><strong>PNG</strong><span>Display image</span></button>
+          <button type="button" data-action="exr"><strong>EXR</strong><span>Linear HDR image</span></button>
+          <button type="button" data-action="json"><strong>JSON</strong><span>Simulation state</span></button>
+          <button type="button" data-action="csv"><strong>CSV</strong><span>Ray samples</span></button>
+        </div>
+        <p class="hint">Inspect a ray before exporting its path as CSV.</p>
+      </div>
+    </dialog>
+  </div>
+  <div id="notice" role="status" aria-atomic="true"></div>
+
+  <article id="reference" aria-label="Horizon offline reference">
+     <header class="brand"><img src="static/mark.svg" width="40" height="40" alt="">Horizon</header>
+     <img class="poster" src="static/preview.webp" alt="A render of the black hole’s shadow against the glowing arcs of the accretion disk.">
+     <div>
+       <h2>Relativistic black hole simulator</h2>
+       <p class="wasm-status" role="status">The interactive view hasn’t started. Check that your browser allows WebAssembly and reload when connected. The image above is a still render.</p>
+       <noscript><p>Scripts are disabled, so only the still image and offline reference are available.</p></noscript>
+       <p class="loading">Loading interactive view…</p>
+      <details>
+        <summary>Offline reference: light, distance and time</summary>
+        <p>Horizon follows rays backward from the observer. An escaping ray can show the distant sky. A captured ray ends at the black hole. Either can meet luminous gas on its way, so the visible disk can cover part of the shadow.</p>
+        <h3>Reading a nonrotating black hole</h3>
+        <p>One gravitational radius, <var>r</var><sub>g</sub> = GM/c², sets the distance scale for a hole of mass M. The horizon is at 2 gravitational radii. Light can circle at 3, but that orbit is unstable. The innermost stable circular orbit for matter is at 6.</p>
+        <h3>Time dilation</h3>
+        <p>One gravitational time unit is <var>t</var><sub>g</sub> = GM/c³. A stationary observer outside a nonrotating hole measures a fraction √(1 − 2<var>r</var><sub>g</sub>/<var>r</var>) of the time measured far away. At 6 gravitational radii that fraction is √(2/3), about 0.816.</p>
+        <h3>One flash, two arrivals</h3>
+        <p>Light from the same flash can pass on opposite sides of a black hole. The paths bend by different amounts, so the same observer can see the flash twice. The difference between arrival times on the observer’s clock is the proper delay.</p>
+      </details>
+    </div>
+  </article>
+</body>
+</html>

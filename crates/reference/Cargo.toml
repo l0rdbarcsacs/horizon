@@ -1,0 +1,13 @@
+[package]
+name = "horizon-reference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+astro-float = { version = "0.9.6", default-features = false, features = ["std", "serde"] }
+serde.workspace = true
+
+[dev-dependencies]
+horizon-physics.workspace = true
