@@ -1,5 +1,6 @@
 mod download;
 
+pub(crate) use download::download;
 pub use download::perform;
 use serde::Serialize;
 use std::fmt::Write;

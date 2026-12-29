@@ -1262,3 +1262,251 @@ body.focus-view #stage { height: 100%; }
 @media (prefers-reduced-motion: reduce) {
   #echo-stage button { transition: none; }
 }
+
+/* Observatory and Oracle replace the sky and its time ruler, not the shell. */
+body:not([data-mode="observatory"], [data-mode="oracle"]) #radio-stage,
+body:is([data-mode="observatory"], [data-mode="oracle"]) :is(#stage, .transport) { display: none; }
+#radio-stage {
+  grid-area: stage;
+  container: radio / size;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--control) transparent;
+  scroll-padding: 12px;
+  padding: 0 var(--stage-right) calc(24px + var(--safe-bottom)) calc(var(--pad) + var(--safe-left));
+  background: var(--ground);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+#radio-stage:focus-visible { outline-offset: -3px; }
+.focus-view #radio-stage { height: 100%; padding-top: var(--safe-top); }
+#radio-stage > * {
+  --radio-gap: clamp(14px, 2cqw, 24px);
+  max-width: 82rem;
+  margin-inline: auto;
+}
+.radio-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding-top: 10px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--ground);
+}
+.radio-head h2 { font-size: 1.25rem; font-weight: 600; line-height: 1.2; letter-spacing: -.025em; }
+.radio-tabs { grid-column: 1 / -1; grid-row: 2; display: flex; }
+.radio-tabs button {
+  flex: 1;
+  min-height: 44px;
+  padding-inline: 8px;
+  color: var(--muted);
+  border-radius: 0;
+  border-bottom: 1px solid transparent;
+  margin-bottom: -1px;
+}
+.radio-tabs button[aria-pressed="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+.radio-tabs button:focus-visible { outline-offset: -3px; }
+#radio-stage .radio-primary {
+  justify-self: end;
+  min-height: 40px;
+  max-width: 100%;
+  padding: 6px 14px;
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 600;
+}
+#radio-status:empty { display: none; }
+#radio-status { padding-top: 12px; color: var(--secondary); }
+#radio-stage [aria-busy="true"] { cursor: progress; }
+#radio-body { padding-top: var(--radio-gap); }
+#radio-ready, #oracle-result, .radio-maps, .radio-plots, .radio-fit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--radio-gap);
+  align-items: start;
+}
+.radio-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px var(--radio-gap);
+}
+.radio-stats dt { color: var(--muted); font-size: .8125rem; }
+.radio-stats dd { margin-top: 2px; font: 1rem/1.3 var(--mono); }
+.radio-map, .radio-plot, .radio-summary { min-width: 0; }
+#radio-stage figcaption {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--rule);
+  font-size: 1rem;
+  font-weight: 550;
+  line-height: 1.25;
+}
+#radio-stage figcaption small { color: var(--muted); font: .75rem/1.4 var(--mono); }
+.radio-graph { display: block; width: 100%; height: auto; }
+.radio-plot:has(.graph-corner) {
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--track) transparent;
+}
+.graph-corner { min-width: 345px; }
+.radio-summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.radio-summary h2 {
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+  font-size: 1.0625rem;
+  font-weight: 600;
+  letter-spacing: -.015em;
+}
+.radio-summary table { width: 100%; border-collapse: collapse; font-size: .8125rem; text-align: right; }
+.radio-summary :is(th, td) { padding: 10px 0 10px 8px; border-bottom: 1px solid var(--rule); }
+.radio-summary :is(th, td):first-child { padding-left: 0; text-align: left; font-weight: 500; }
+.radio-summary thead th { color: var(--muted); font-size: .75rem; font-weight: 500; text-align: right; }
+.radio-summary td:not(:first-child) { font-family: var(--mono); color: var(--secondary); }
+.radio-summary td:nth-child(2) { color: var(--ink); }
+.radio-note, .radio-warning { font-size: .875rem; line-height: 1.55; }
+.radio-note { max-width: 76ch; color: var(--secondary); }
+.radio-note a { color: var(--accent); text-underline-offset: .2em; }
+.radio-note a:is(:hover, :focus-visible) { color: var(--ink); }
+.radio-warning, .radio-error, #radio-error { color: var(--accent); }
+.radio-error, #radio-error { line-height: 1.55; }
+.radio-exports { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 14px; border-top: 1px solid var(--rule); }
+.radio-exports button { flex: 1 1 8rem; }
+
+/* Size by the space left after the rail opens. Match the height of a square
+   plot to the adjacent 360:230 flux plot without stretching either SVG. */
+@container radio (min-width: 36rem) {
+  .radio-head { grid-template-columns: 1fr auto 1fr; gap: 16px; padding: 0; }
+  .radio-head h2 { font-size: 1.375rem; }
+  .radio-tabs { grid-area: 1 / 2; }
+  .radio-tabs button { flex: none; min-height: 60px; padding-inline: 16px; }
+  .radio-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .radio-stats dd { font-size: 1.125rem; }
+  .radio-maps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .radio-exports button { flex: 0 1 auto; }
+}
+@container radio (min-width: 36rem) and (min-height: 32rem) {
+  .radio-head { position: sticky; top: 0; z-index: 1; }
+  #radio-body :is(button, a, [tabindex], #oracle-result) { scroll-margin-top: 68px; }
+}
+@container radio (min-width: 42rem) {
+  .radio-plots { grid-template-columns: minmax(17.5rem, 23fr) minmax(0, 36fr); }
+}
+@container radio (min-width: 47rem) {
+  .radio-fit { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+}
+@container radio (min-width: 59rem) {
+  /* Two pairs of matched maps beside a stack of Fourier diagnostics.
+     The two square widths sum to the height of the 1:1 + 360:230 stack. */
+  #radio-ready:has(> .radio-maps) { grid-template-columns: minmax(0, 1fr) 36.5%; }
+  #radio-ready > * { grid-column: 1 / -1; }
+  #radio-ready > .radio-maps { grid-area: 2 / 1; }
+  #radio-ready:has(> .radio-maps) > .radio-plots { grid-area: 2 / 2; grid-template-columns: minmax(0, 1fr); }
+  #radio-ready:has(> .radio-maps) > .radio-eht { grid-column: 1; }
+  #radio-ready:has(> .radio-maps) > .radio-eht + .radio-note { grid-column: 2; padding-top: 10px; border-top: 1px solid var(--rule); }
+}
+@container radio (max-width: 46.99rem) {
+  .radio-summary { grid-row: 1; }
+}
+@container radio (max-width: 22rem) {
+  .radio-summary table { font-size: .75rem; }
+  .radio-summary :is(th, td) { padding-inline-start: 4px; }
+  #radio-stage .radio-primary { padding-inline: 9px; font-size: .8125rem; }
+}
+
+/* The station mask and continuous controls share the existing instrument rail. */
+.radio-controls > section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 18px var(--pad);
+}
+.radio-controls > section + section { border-top: 1px solid var(--rule); }
+.radio-controls h3 { color: var(--ink); font-size: 1rem; font-weight: 600; letter-spacing: -.015em; }
+.radio-controls .radio-note { font-size: .8125rem; color: var(--muted); }
+.radio-choices, .radio-stations { display: grid; gap: 6px; }
+.radio-choices { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.radio-stations { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+:is(.radio-controls, .radio-exports, .radio-error) button, #radio-file::file-selector-button {
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--control);
+  border-radius: var(--corner);
+  color: var(--ink);
+  background-color: var(--raised);
+  font-size: .8125rem;
+}
+.radio-controls button[aria-pressed="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background-color: var(--selected);
+}
+.radio-stations button { justify-content: start; text-align: left; gap: 7px; padding-inline: 8px; }
+.radio-stations button::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+}
+.radio-stations button[aria-pressed="true"]::before { background: currentColor; }
+.radio-range, .radio-field { display: grid; align-items: center; gap: 0 8px; font-weight: 500; }
+.radio-range { grid-template-columns: 1fr auto; }
+.radio-range output { font: .8125rem/1.45 var(--mono); color: var(--accent); text-align: right; }
+.radio-range input[type="range"] {
+  grid-column: 1 / -1;
+  --thumb-w: 10px;
+  --thumb-h: 16px;
+  --thumb-r: 2px;
+  height: 30px;
+}
+.radio-field { grid-template-columns: minmax(0, 1fr) minmax(0, 56%); }
+.radio-field input { min-width: 0; width: 100%; }
+.radio-file { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-weight: 500; }
+#radio-file { width: 100%; min-width: 0; font-size: .8125rem; color: var(--secondary); cursor: pointer; }
+#radio-file::file-selector-button { margin-right: 10px; font-family: inherit; font-weight: 500; cursor: pointer; }
+@media (hover: hover) {
+  .radio-tabs button:hover { background-color: var(--raised); color: var(--ink); }
+  :is(.radio-controls, .radio-exports, .radio-error) button:hover:not(:disabled), #radio-file:hover::file-selector-button {
+    background-color: var(--hover);
+    border-color: var(--track);
+  }
+  .radio-controls button[aria-pressed="true"]:hover:not(:disabled) { border-bottom-color: var(--accent); }
+  #radio-stage .radio-primary:hover:not(:disabled) { background: var(--accent); }
+}
+:is(.radio-controls, .radio-exports, .radio-error, .radio-tabs) button:active:not(:disabled) { background-color: var(--control); }
+#radio-stage .radio-primary:active:not(:disabled) { background: var(--secondary); }
+@media (any-pointer: coarse), (max-width: 960px) {
+  :is(.radio-controls, #radio-body) button, #radio-stage .radio-primary, #radio-file::file-selector-button { min-height: 44px; }
+  .radio-range input[type="range"] { --thumb-w: 15px; --thumb-h: 20px; }
+  .radio-stations, .radio-choices { gap: 8px; }
+}
+@media (max-width: 960px) {
+  .radio-controls { padding-bottom: var(--safe-bottom); }
+}
+@media (max-width: 529px), (max-width: 960px) and (min-height: 511px) {
+  body.panel-open:is([data-mode="observatory"], [data-mode="oracle"]) #app {
+    grid-template-rows: auto minmax(0, 1fr) min(45dvh, 28rem) auto;
+  }
+}
+@media (min-width: 640px) and (max-width: 960px) and (min-height: 511px) {
+  .radio-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .radio-controls > section:nth-child(2) { border-top: 0; }
+}
+@media (max-height: 800px) and (min-width: 961px) {
+  .radio-controls > section { gap: 8px; padding-block: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #radio-stage { scroll-behavior: auto; }
+}
+@media (forced-colors: active) {
+  :is(.radio-tabs, .radio-controls) button[aria-pressed="true"] { border-bottom: 2px solid Highlight; }
+  .radio-graph { forced-color-adjust: none; background: var(--ground); }
+}

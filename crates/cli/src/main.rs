@@ -1,4 +1,5 @@
-//! Native, software-only diagnostics and reference exports for HORIZON.
+//! Native diagnostics, interferometry and reference exports for HORIZON.
+mod radio;
 mod render;
 
 use std::{
@@ -19,7 +20,7 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 #[command(
     name = "horizon-cli",
     version,
-    about = "HORIZON • software geodesics and reference images",
+    about = "HORIZON • geodesics, offline rendering and radio interferometry",
     after_help = "Input angles are degrees; output angles are radians. Distances: GM/c². Times: GM/c³ unless marked seconds. Set RAYON_NUM_THREADS to bound CPU parallelism."
 )]
 struct Cli {
@@ -51,6 +52,12 @@ enum Command {
     },
     /// Render tiled sRGB PNG or scene-linear float RGB OpenEXR, up to 16384 per side.
     Render(render::Render),
+    /// Sample a ray-traced source with a virtual Earth-rotation array.
+    Observe(radio::Observe),
+    /// Reconstruct a radio image from a visibility observation.
+    Reconstruct(radio::Reconstruct),
+    /// Fit mass, spin and inclination using only measured complex visibilities.
+    Infer(radio::Infer),
     /// Time a camera sequence and compare each interactive quality with f64 (JSON lines).
     Benchmark(render::Benchmark),
     /// Export validated Schwarzschild transfer or static-observer shadow data (CSV).
@@ -336,6 +343,9 @@ fn main() -> Result<()> {
             csv(output, |out| ray(out, &cam, u, v))
         }
         Command::Render(args) => args.run(),
+        Command::Observe(args) => args.run(),
+        Command::Reconstruct(args) => args.run(),
+        Command::Infer(args) => args.run(),
         Command::Benchmark(args) => args.run(),
         Command::Tables {
             kind,

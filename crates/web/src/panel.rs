@@ -580,7 +580,7 @@ fn measurements(html: &mut String, s: &State) {
         }
     }
     observables(&s.cam, |id, label, v| row(html, id, label, v));
-    if s.mode == "lab" || s.mode == "observatory" {
+    if s.mode == "lab" || s.mode == "sky" {
         html.push_str("<p class='hint'>The angular shadow radius applies to a static Schwarzschild observer. Orbit radii refer to increasing equatorial azimuth.</p>");
     }
     html.push_str("</section>");
@@ -650,6 +650,9 @@ fn quality(html: &mut String, s: &State) {
 }
 
 pub fn html(s: &State) -> String {
+    if s.is_radio() {
+        return crate::radio::panel(s);
+    }
     if s.mode == "echoes" {
         return crate::echoes::panel(s);
     }
@@ -692,7 +695,8 @@ pub fn html(s: &State) -> String {
         }
         _ => {
             quality(&mut html, s);
-            if s.mode == "observatory" {
+            if s.mode == "sky" {
+                html.push_str("<section class='section'><h2>Live sky</h2><div class='group'><button type='button' class='button' data-action='mode' data-value='observatory'>Radio array</button><button type='button' class='button' data-action='mode' data-value='oracle'>Oracle</button></div></section>");
                 camera(&mut html, s, &frame);
                 measurements(&mut html, s);
                 spacetime(&mut html, &frame, false);
@@ -708,7 +712,7 @@ pub fn html(s: &State) -> String {
 }
 
 pub fn update(s: &State) {
-    if s.mode == "echoes" {
+    if s.mode == "echoes" || s.is_radio() {
         return;
     }
     experiments::update(s);
@@ -1023,7 +1027,7 @@ pub fn project(s: &State) {
 }
 
 pub fn overlay(s: &State, aspect: f64) -> String {
-    if s.mode == "echoes" {
+    if s.mode == "echoes" || s.is_radio() {
         return String::new();
     }
     let mut html = if s.mode == "experiments" {

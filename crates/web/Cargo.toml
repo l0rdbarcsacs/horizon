@@ -12,6 +12,8 @@ path = "src/main.rs"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 horizon-physics.workspace = true
 horizon-optics.workspace = true
+horizon-radio.workspace = true
+base64 = "0.22"
 bytemuck.workspace = true
 console_error_panic_hook = "0.1.7"
 exr = { version = "1", default-features = false }
@@ -32,6 +34,6 @@ features = [
     "Element", "Node", "NodeList", "DomRect", "DomRectReadOnly", "DomTokenList",
     "HtmlElement", "HtmlAnchorElement", "HtmlDialogElement", "HtmlInputElement", "HtmlSelectElement",
     "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent",
-    "Blob", "BlobPropertyBag", "Clipboard",
+    "Blob", "BlobPropertyBag", "Clipboard", "File", "FileList",
     "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "WebGl2RenderingContext", "WebGlQuery",
 ]

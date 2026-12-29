@@ -4,6 +4,7 @@ use horizon_physics::{
     ray::{trace, Trace},
     Camera,
 };
+use horizon_radio::{Settings, Target};
 use serde::Serialize;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write;
@@ -44,6 +45,12 @@ pub struct State {
     pub selected: Option<[f64; 2]>,
     pub trace: Option<Trace>,
     pub perf: Perf,
+    #[serde(skip)]
+    pub radio: Settings,
+    #[serde(skip)]
+    pub clean: usize,
+    #[serde(skip)]
+    pub draws: usize,
     // A seek restores the launch event, not just the displayed clocks.
     pub(crate) launch: Option<Camera>,
     #[serde(skip)]
@@ -79,6 +86,9 @@ impl Default for State {
             selected: None,
             trace: None,
             perf: Perf::default(),
+            radio: Settings::default(),
+            clean: 80,
+            draws: 384,
             launch: None,
             time_error: 0.0,
             auto_flash_fov: false,
@@ -217,6 +227,28 @@ impl State {
             s.set("mode", "experiments");
         }
 
+        if s.is_radio() {
+            // Apply the target first: it defines the allowed mass interval.
+            for key in [
+                "radio_target",
+                "radio_mass",
+                "radio_spin",
+                "radio_angle",
+                "radio_frequency",
+                "radio_hours",
+                "radio_stations",
+                "radio_sigma",
+                "radio_seed",
+                "radio_clean",
+                "radio_draws",
+            ] {
+                if let Some(value) = params.get(key) {
+                    s.set(key, &value);
+                }
+            }
+            return s;
+        }
+
         // URL order must not affect presets, radius bounds, or the launch frame.
         // A link carries both the visible controls and the original motion keys.
         for key in [
@@ -294,6 +326,30 @@ impl State {
                 Some(format!("{}{path}", location.origin().ok()?))
             })
             .unwrap_or_else(|| "https://horizon.cerberus.cl/".into());
+        if self.is_radio() {
+            let s = self.radio;
+            return format!(
+                "{base}?mode={}&radio_target={}&radio_mass={}&radio_spin={}&radio_angle={}\
+                 &radio_frequency={}&radio_hours={}&radio_stations={}&radio_sigma={}\
+                 &radio_seed={}&radio_clean={}&radio_draws={}",
+                self.mode,
+                if s.target == Target::M87 {
+                    "m87"
+                } else {
+                    "sgra"
+                },
+                s.source.mass_solar,
+                s.source.spin,
+                s.source.inclination_deg,
+                s.frequency_ghz,
+                s.hours,
+                s.stations,
+                s.sigma,
+                s.seed,
+                self.clean,
+                self.draws
+            );
+        }
         let c = self.cam;
         // All string controls are drawn from closed enums; no original query,
         // fragment, credentials or arbitrary parameter values are propagated.
@@ -554,7 +610,10 @@ impl State {
         }
         // Do not carry a specialized vacuum/flash setup into a new flight.
         if matches!(self.mode.as_str(), "experiments" | "echoes")
-            && matches!(mode, "flight" | "cinema" | "observatory" | "benchmark")
+            && matches!(
+                mode,
+                "flight" | "cinema" | "observatory" | "oracle" | "sky" | "benchmark"
+            )
         {
             self.cam = Camera::default();
             self.observer = "zamo".into();
@@ -590,11 +649,12 @@ impl State {
                 self.quality = 2;
                 self.playing = true;
             }
-            "observatory" | "benchmark" => {
+            "sky" | "benchmark" => {
                 self.observer = "zamo".into();
                 self.sync_observer();
-                self.playing = mode == "observatory";
+                self.playing = mode == "sky";
             }
+            "observatory" | "oracle" => self.playing = false,
             "flight" | "lab" => self.playing = mode == "flight",
             _ => return,
         }
@@ -608,7 +668,54 @@ impl State {
         }
     }
 
+    pub(crate) fn is_radio(&self) -> bool {
+        matches!(self.mode.as_str(), "observatory" | "oracle")
+    }
+
+    fn set_radio(&mut self, key: &str, value: &str) {
+        let s = &mut self.radio;
+        if key == "radio_target" {
+            let target = match value {
+                "m87" => Target::M87,
+                "sgra" => Target::Sgra,
+                _ => return,
+            };
+            if s.target != target {
+                s.target = target;
+                s.source.mass_solar = target.mass_scale();
+                s.source.inclination_deg = if target == Target::M87 { 17.0 } else { 57.0 };
+            }
+            return;
+        }
+        let Some(x) = number(value) else { return };
+        match key {
+            "radio_reset" => {
+                *s = Settings::default();
+                self.clean = 80;
+                self.draws = 384;
+            }
+            "radio_mass" => {
+                let nominal = s.target.mass_scale();
+                s.source.mass_solar = x.clamp(0.7 * nominal, 1.3 * nominal);
+            }
+            "radio_spin" => s.source.spin = x.clamp(-0.9, 0.9),
+            "radio_angle" => s.source.inclination_deg = x.clamp(15.0, 85.0),
+            "radio_frequency" => s.frequency_ghz = x.clamp(86., 345.),
+            "radio_hours" => s.hours = x.clamp(1., 12.),
+            "radio_sigma" => s.sigma = x.clamp(0.001, 0.2),
+            "radio_seed" => s.seed = x.round() as u32,
+            "radio_stations" if (0.0..=255.0).contains(&x) => s.stations = x.round() as u16,
+            "radio_station" if (0.0..8.0).contains(&x) => s.stations ^= 1 << (x as u32),
+            "radio_clean" => self.clean = x.round().clamp(0., 500.) as usize,
+            "radio_draws" => self.draws = x.round().clamp(128., 8192.) as usize,
+            _ => {}
+        }
+    }
+
     pub fn set(&mut self, key: &str, value: &str) {
+        if self.is_radio() && key != "mode" {
+            return self.set_radio(key, value);
+        }
         // Links, shortcuts and panel controls all pass through the same gate.
         if self.mode == "experiments" && !experiments::allows(self.experiment, key, value) {
             return;

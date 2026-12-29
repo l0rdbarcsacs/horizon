@@ -621,6 +621,39 @@ impl Tab {
         )
     }
 
+    fn interferometer(&mut self) -> Result<()> {
+        self.mode("observatory")?;
+        self.expect_panel(true)?;
+        self.wait_for("#radio-ready .radio-maps")?;
+        self.click("#panel [data-key=radio_target][data-value=m87]")?;
+        self.wait_for("#radio-ready .radio-eht")?;
+        ensure!(
+            self.markup(".radio-stats")?.contains("M87*"),
+            "M87 observation not selected"
+        );
+        self.click("#panel [data-key=radio_target][data-value=sgra]")?;
+        self.until("Sgr A* replaces M87 comparison", |tab| {
+            Ok(tab.find("#radio-ready .radio-maps")? != 0
+                && tab.find(".radio-eht")? == 0
+                && tab.markup(".radio-stats")?.contains("Sgr A*"))
+        })?;
+        self.click("#radio-stage .radio-primary")?;
+        self.wait_for("body[data-mode=oracle] #oracle-run:enabled")?;
+        self.click("#oracle-run")?;
+        self.wait_for("#oracle-result table")?;
+        for (i, low, high) in [(1, 3.5, 4.5), (2, 0.24, 0.66), (3, 49., 65.)] {
+            let selector = format!("#oracle-result tbody tr:nth-child({i}) td");
+            let value = self.reading(&selector, "")?;
+            ensure!(
+                (low..=high).contains(&value),
+                "unexpected posterior for row {i}: {value}"
+            );
+        }
+        self.click("#radio-stage [data-value=sky]")?;
+        self.wait_for("body[data-mode=sky] #panel #hz-metric")?;
+        self.renderer()
+    }
+
     fn benchmark(&mut self) -> Result<()> {
         self.mode("benchmark")?;
         self.expect_panel(true)?;
@@ -714,8 +747,7 @@ impl Tab {
         self.free_flight()?;
         self.mode("cinema")?;
         self.expect_panel(false)?;
-        self.mode("observatory")?;
-        self.expect_panel(true)?;
+        self.interferometer()?;
         self.echoes()?;
         self.mode("experiments")?;
         self.expect_panel(true)?;

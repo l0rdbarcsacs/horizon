@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{self, BufWriter, Seek, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -63,6 +63,15 @@ struct Scene {
     scientific: bool,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Resolution {
+    Hd,
+    #[value(name = "4k")]
+    Uhd,
+    #[value(name = "8k")]
+    EightK,
+}
+
 #[derive(Args)]
 pub(super) struct Render {
     #[command(flatten)]
@@ -71,15 +80,24 @@ pub(super) struct Render {
     width: u32,
     #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(u32).range(1..=16384))]
     height: u32,
+    /// Standard 16:9 export dimensions instead of --width and --height.
+    #[arg(long, value_enum, conflicts_with_all = ["width", "height"])]
+    preset: Option<Resolution>,
     /// Ray solver; both modes use the same linear-light material model.
     #[arg(long, value_enum, default_value = "f32")]
     precision: Precision,
     /// Interactive integration budget: 0 fast, 1 normal, 2 high.
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(0..=2))]
     quality: u32,
-    /// Stratified samples per pixel, a square number from 1 through 256.
+    /// Stratified samples per pixel, a square number from 1 through 1024.
     #[arg(long, default_value_t = 1, value_parser = sample_count)]
     samples: u32,
+    /// Browser scene JSON. Repeat in order for a keyframed camera path.
+    #[arg(long = "scene", conflicts_with_all = ["spin","radius","inclination","azimuth","fov","yaw","pitch","roll","velocity","radial","time","disk","opacity","thickness","exposure","scientific","quality"])]
+    snapshots: Vec<PathBuf>,
+    /// Sample two or more scenes into numbered files, including both endpoints.
+    #[arg(long, requires = "snapshots", value_parser = clap::value_parser!(u32).range(2..=65536))]
+    frames: Option<u32>,
     /// Output file. Extension selects .png (sRGB8) or .exr (linear RGB32F).
     #[arg(short, long, default_value = "horizon.png")]
     output: PathBuf,
@@ -87,10 +105,10 @@ pub(super) struct Render {
 
 fn sample_count(value: &str) -> Result<u32, &'static str> {
     let samples = value.parse::<u32>().map_err(|_| "expected an integer")?;
-    if (1..=256).contains(&samples) && samples.isqrt().pow(2) == samples {
+    if (1..=1024).contains(&samples) && samples.isqrt().pow(2) == samples {
         Ok(samples)
     } else {
-        Err("expected a perfect square in [1, 256], e.g. 1, 4, 9 or 16")
+        Err("expected a perfect square in [1, 1024], e.g. 1, 4, 9, 256 or 1024")
     }
 }
 
@@ -282,20 +300,81 @@ struct Raster {
 }
 
 impl Render {
+    fn dimensions(&self) -> (u32, u32) {
+        match self.preset {
+            Some(Resolution::Hd) => (1920, 1080),
+            Some(Resolution::Uhd) => (3840, 2160),
+            Some(Resolution::EightK) => (7680, 4320),
+            None => (self.width, self.height),
+        }
+    }
+
     pub(super) fn run(self) -> Result<()> {
-        let mut frame = self
-            .scene
-            .frame(self.width, self.height, self.precision, self.quality)?;
+        let (width, height) = self.dimensions();
         let extension = self
             .output
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or_default();
         let linear = extension.eq_ignore_ascii_case("exr");
+        if !linear && !extension.eq_ignore_ascii_case("png") {
+            return Err("--output must end in .png or .exr".into());
+        }
+        if self.snapshots.is_empty() {
+            let frame = self
+                .scene
+                .frame(width, height, self.precision, self.quality)?;
+            return self.write_frame(frame, &self.output, linear);
+        }
+        let shots = self
+            .snapshots
+            .iter()
+            .map(|path| horizon_scene::Shot::load(path))
+            .collect::<io::Result<Vec<_>>>()?;
+        let frame = |shot: horizon_scene::Shot| Frame {
+            camera: shot.cam,
+            p: shot.optics(width, height),
+            width,
+            height,
+        };
+        if shots.len() == 1 && self.frames.is_none() {
+            if self.output.try_exists()?
+                && self.output.canonicalize()? == self.snapshots[0].canonicalize()?
+            {
+                return Err("Output must not overwrite the scene".into());
+            }
+            return self.write_frame(frame(shots[0]), &self.output, linear);
+        }
+        let frames = self.frames.ok_or("Multiple scenes require --frames")?;
+        if shots.len() < 2 || shots.len() > frames as usize {
+            return Err("Supply at least two keyframes and at least one frame per keyframe".into());
+        }
+        if shots.iter().any(|s| {
+            (s.disk, s.scientific, s.quality)
+                != (shots[0].disk, shots[0].scientific, shots[0].quality)
+        }) {
+            return Err("All keyframes must share disk, display profile and quality".into());
+        }
+        let stem = self
+            .output
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid sequence name")?;
+        for index in 0..frames {
+            let x = f64::from(index) * (shots.len() - 1) as f64 / f64::from(frames - 1);
+            let left = (x as usize).min(shots.len() - 2);
+            let shot = shots[left].interpolate(shots[left + 1], x - left as f64);
+            let path = self
+                .output
+                .with_file_name(format!("{stem}-{index:05}.{extension}"));
+            self.write_frame(frame(shot), &path, linear)?;
+        }
+        Ok(())
+    }
+
+    fn write_frame(&self, mut frame: Frame, output: &Path, linear: bool) -> Result<()> {
         if linear {
             frame.p.disk.z = 1.0;
-        } else if !extension.eq_ignore_ascii_case("png") {
-            return Err("--output must end in .png or .exr".into());
         }
         let raster = Raster {
             frame,
@@ -304,7 +383,12 @@ impl Render {
             unresolved: AtomicU64::new(0),
         };
         let start = Instant::now();
-        let mut writer = BufWriter::new(File::create(&self.output)?);
+        let file = if self.frames.is_some() {
+            File::create_new(output)?
+        } else {
+            File::create(output)?
+        };
+        let mut writer = BufWriter::new(file);
         if linear {
             raster.exr(&mut writer)?;
         } else {
@@ -313,9 +397,9 @@ impl Render {
         writer.flush()?;
         eprintln!(
             "{}: {}x{}, {} spp, {} unresolved rays, {:.3} s",
-            self.output.display(),
-            self.width,
-            self.height,
+            output.display(),
+            frame.width,
+            frame.height,
             self.samples,
             raster.unresolved.into_inner(),
             start.elapsed().as_secs_f64()
@@ -573,6 +657,7 @@ mod tests {
             ("--height", "16385"),
             ("--samples", "2"),
             ("--samples", "0"),
+            ("--samples", "1089"),
         ] {
             assert!(Cli::try_parse_from(["horizon-cli", "render", flag, bad]).is_err());
         }
@@ -588,6 +673,28 @@ mod tests {
             .unwrap();
         assert_eq!(frame.uv(0.5, 0.5), (-16383.0, 0.0));
         assert_eq!(frame.uv(16383.5, 0.5), (16383.0, 0.0));
+    }
+
+    #[test]
+    fn cinema_grid_and_sample_limits_are_independent() {
+        let cli = Cli::try_parse_from([
+            "horizon-cli",
+            "render",
+            "--preset",
+            "8k",
+            "--samples",
+            "1024",
+        ])
+        .unwrap();
+        let Command::Render(r) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(r.dimensions(), (7680, 4320));
+        assert_eq!(r.samples.isqrt(), 32);
+        assert!(
+            Cli::try_parse_from(["horizon-cli", "render", "--preset", "8k", "--height", "1"])
+                .is_err()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{experiments, output, panel, runtime, state::State};
+use crate::{experiments, output, panel, radio, runtime, state::State};
 use horizon_physics::{ray, tg};
 use leptos::{
     mount::mount_to,
@@ -293,10 +293,13 @@ impl App {
     }
 
     fn mode_sheet(&mut self) {
-        self.sheet(matches!(
-            self.state.mode.as_str(),
-            "lab" | "experiments" | "benchmark" | "observatory"
-        ));
+        let full_width = document().document_element().unwrap_throw().client_width() > 960;
+        self.sheet(
+            matches!(
+                self.state.mode.as_str(),
+                "lab" | "experiments" | "benchmark" | "sky"
+            ) || (self.state.is_radio() && full_width),
+        );
     }
 
     fn toggle_sheet(&mut self) {
@@ -374,11 +377,15 @@ impl App {
             .set_attribute("data-mode", &s.mode)
             .unwrap_throw();
         let modes = document()
-            .query_selector_all("[data-action=mode]")
+            .query_selector_all("#modes [data-action=mode]")
             .unwrap_throw();
         for i in 0..modes.length() {
             let button: Element = modes.item(i).unwrap_throw().unchecked_into();
-            let selected = attr(&button, "data-value") == s.mode;
+            let selected = attr(&button, "data-value")
+                == match s.mode.as_str() {
+                    "oracle" | "sky" => "observatory",
+                    mode => mode,
+                };
             class(&button, "active", selected);
             flag(&button, "aria-pressed", selected);
         }
@@ -420,6 +427,29 @@ impl App {
         }
         if top {
             export_options(s);
+            let export = document()
+                .query_selector(".export-button")
+                .unwrap_throw()
+                .unwrap_throw();
+            let label = if s.is_radio() {
+                "Export visibility JSON"
+            } else {
+                "Export"
+            };
+            export.set_attribute("aria-label", label).unwrap_throw();
+            export.set_attribute("title", label).unwrap_throw();
+            if s.is_radio() {
+                export.remove_attribute("aria-haspopup").unwrap_throw();
+                export.remove_attribute("aria-controls").unwrap_throw();
+                element("radio-stage").set_scroll_top(0);
+            } else {
+                export
+                    .set_attribute("aria-haspopup", "dialog")
+                    .unwrap_throw();
+                export
+                    .set_attribute("aria-controls", "export-dialog")
+                    .unwrap_throw();
+            }
         }
         self.playback();
         self.invalidate();
@@ -482,7 +512,7 @@ impl App {
     }
 
     fn initialize(&mut self) {
-        if self.initializing || document().hidden() {
+        if self.initializing || document().hidden() || self.state.is_radio() {
             return;
         }
         self.initializing = true;
@@ -539,6 +569,12 @@ impl App {
     fn frame(&mut self, now: f64) {
         self.pending = None;
         if document().hidden() {
+            return;
+        }
+        // The interferometer reads the scientific kernel on the CPU. Do not
+        // allocate a swapchain or continuously redraw an invisible sky.
+        if self.state.is_radio() {
+            radio::update(&self.state);
             return;
         }
         // The SVG trajectory and clocks remain interactive independently of
@@ -644,7 +680,14 @@ impl App {
         self.cancel_run();
         let was_playing = self.state.playing;
         let was_free = self.state.free;
+        let was_radio = self.state.is_radio();
         self.state.set(key, value);
+        if was_radio && !self.state.is_radio() {
+            radio::leave();
+            if self.renderer.is_none() {
+                self.initialize();
+            }
+        }
         if (key == "rotation" && self.state.mode != "echoes") || key == "reference_radius" {
             panel::update(&self.state);
             return;
@@ -691,6 +734,13 @@ impl App {
     fn action(&mut self, button: &Element, action: &str) {
         let value = attr(button, "data-value");
         match action {
+            "export" if self.state.is_radio() => radio::action("radio-observation", &self.state),
+            "share" | "copy" if self.state.is_radio() && radio::imported() => {
+                notice("Imported observations stay on this device. Export visibility JSON to share the data.");
+            }
+            name if self.state.is_radio() && name.starts_with("radio-") => {
+                radio::action(name, &self.state);
+            }
             "play" => self.toggle(),
             "emit" if self.state.mode == "echoes" => {
                 self.state.set("time", "0");
@@ -1005,6 +1055,7 @@ fn click(event: Event) {
                 action.as_str(),
                 "mode" | "panel" | "emit" | "play" | "reset"
             ) || (action == "set" && closest(&button, "#echo-stage").is_some()))
+            && !APP.with_borrow(|app| app.state.is_radio())
         {
             let _ = element("sky").focus();
         }
@@ -1022,6 +1073,15 @@ fn control(event: Event) {
     let Some(el) = target(&event) else {
         return;
     };
+    if el.id() == "radio-file" {
+        if event.type_() == "change" {
+            let input = el.unchecked_ref::<HtmlInputElement>();
+            if let Some(file) = input.files().and_then(|files| files.get(0)) {
+                APP.with_borrow(|app| radio::load(file, &app.state));
+            }
+        }
+        return;
+    }
     let Some(key) = el.get_attribute("data-key") else {
         return;
     };
@@ -1030,6 +1090,12 @@ fn control(event: Event) {
             APP.with_borrow_mut(|app| app.set_control(&el, &key, &select.value(), key != "speed"));
         }
     } else if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
+        if key.starts_with("radio_") && input.type_() == "number" {
+            if event.type_() == "change" {
+                APP.with_borrow_mut(|app| app.set_control(&el, &key, &input.value(), true));
+            }
+            return;
+        }
         if event.type_() == "change" {
             if key == "mass" && input.type_() == "number" {
                 APP.with_borrow(|app| input.set_value_as_number(app.state.mass));
@@ -1080,6 +1146,9 @@ fn keyboard(event: Event) {
         return;
     };
     if closest(&el, "dialog, input, select, textarea, [contenteditable]").is_some() {
+        return;
+    }
+    if APP.with_borrow(|app| app.state.is_radio()) && !matches!(code.as_str(), "KeyC" | "Escape") {
         return;
     }
     if let Some(source) = Press::activation(&code) {

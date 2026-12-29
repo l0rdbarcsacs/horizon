@@ -37,7 +37,7 @@
         </button>
         <button type="button" data-action="mode" data-value="observatory" title="Observatory" aria-label="Observatory">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 12-6 3 6-12 6Zm1 2-4 2 1 2 4-2m9-10 3 6m-8 5-5 7m5-7 5 7"/></svg>
-          <span class="full">Observatory</span><span class="short">Sky</span>
+          <span class="full">Observatory</span><span class="short">Array</span>
         </button>
         <button type="button" data-action="mode" data-value="experiments" title="Experiments" aria-label="Experiments">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8m-6 0v6L3.7 19.1A1.3 1.3 0 0 0 4.8 21h14.4a1.3 1.3 0 0 0 1.1-1.9L14 9V3M7 14c4-2 6 2 10 0"/></svg>
@@ -140,6 +140,7 @@
       </div>
     </main>
 
+    <section id="radio-stage" aria-label="Interferometric observatory" tabindex="-1"></section>
     <aside id="panel" aria-label="Simulation controls and measurements" tabindex="0"></aside>
 
     <footer class="transport" aria-label="Playback and time">
@@ -251,6 +252,9 @@
         <h3>One flash, two arrivals</h3>
         <p>In <strong>Echoes</strong>, send a flash and drag the map to see how two paths bend around the hole. Switch to the observer’s sky to see where each image appears. Jump to either arrival or scrub the timeline to compare them.</p>
         <p>Change the source angle in <strong>Controls</strong> to alter the paths. Changing the mass rescales the delay in seconds without changing the map.</p>
+        <h3>Radio interferometry</h3>
+        <p>In <strong>Observatory</strong>, choose a source and telescope stations. Compare the simulated sky with what the array can recover. <strong>Oracle</strong> estimates mass, spin and inclination from the complex visibilities alone, assuming the selected target’s distance and a fixed emission model.</p>
+        <p>The <a href="https://github.com/eventhorizontelescope/2019-D01-01" target="_blank" rel="noopener noreferrer">2017 M87* data from the Event Horizon Telescope Collaboration</a> are a separate amplitude comparison. They are not used as phase-calibrated data for the fit. For the original camera instruments, choose <strong>Live sky</strong>.</p>
         <h3>Reading the image</h3>
         <p>The dark shadow marks directions where light cannot escape. Gravity bends light from the far side of the disk into arcs above and below the hole. Motion shifts the light’s frequency and changes its brightness.</p>
         <h3>Comparing clocks</h3>

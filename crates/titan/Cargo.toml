@@ -1,0 +1,22 @@
+[package]
+name = "horizon-titan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "horizon-titan"
+path = "src/main.rs"
+
+[dependencies]
+horizon-physics.workspace = true
+horizon-optics.workspace = true
+horizon-scene.workspace = true
+bytemuck.workspace = true
+clap = { version = "4", features = ["derive"] }
+png.workspace = true
+serde_json.workspace = true
+pollster = "0.4"
+wgpu = { version = "=26.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }

@@ -53,6 +53,16 @@ jobs:
           cargo test --locked --workspace
           cargo run --locked -p horizon-cli -- flash
 
+      - name: Check the instrument round trip and offline renderer
+        run: |
+          cargo run --locked -p horizon-cli -- observe -o target/observation.json
+          cargo run --locked -p horizon-cli -- reconstruct -i target/observation.json -o target/restored.png
+          cargo run --locked -p horizon-cli -- infer -i target/observation.json --seed 2027 -o target/fit.json
+          jq -e '.converged and (.best.mass_solar / 4000000 - 1 | fabs) < 0.05 and (.best.spin - 0.45 | fabs) < 0.08 and (.best.inclination_deg - 57 | fabs) < 3' target/fit.json
+          cargo run --locked -p horizon-cli -- render --width 3 --height 2 --samples 1024 -o target/strata.exr
+          rustfmt --edition 2021 --check tools/eht.rs
+          rustc --edition 2021 -D warnings tools/eht.rs -o target/eht
+
       - name: Cache pinned web tools
         id: web-tools
         uses: actions/cache@v5

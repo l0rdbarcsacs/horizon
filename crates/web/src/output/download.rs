@@ -305,7 +305,7 @@ fn trajectory(s: &State) -> Result<String, &'static str> {
     Ok(csv)
 }
 
-fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), &'static str> {
     let options = BlobPropertyBag::new();
     options.set_type(mime);
     let parts = Array::of1(&Uint8Array::from(bytes));

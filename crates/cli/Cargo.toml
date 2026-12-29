@@ -13,6 +13,8 @@ path = "src/main.rs"
 horizon-physics.workspace = true
 horizon-reference.workspace = true
 horizon-optics.workspace = true
+horizon-radio.workspace = true
+horizon-scene.workspace = true
 clap = { version = "4", features = ["derive"] }
 exr = "1"
 png.workspace = true

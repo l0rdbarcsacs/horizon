@@ -6,6 +6,9 @@ members = [
     "crates/optics",
     "crates/web",
     "crates/cli",
+    "crates/radio",
+    "crates/scene",
+    "crates/titan",
 ]
 exclude = ["gpu/compiler", "gpu/shader"]
 
@@ -19,6 +22,8 @@ publish = false
 horizon-physics = { path = "crates/physics" }
 horizon-reference = { path = "crates/reference" }
 horizon-optics = { path = "crates/optics" }
+horizon-radio = { path = "crates/radio" }
+horizon-scene = { path = "crates/scene" }
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.17"
 serde = { version = "1", features = ["derive"] }

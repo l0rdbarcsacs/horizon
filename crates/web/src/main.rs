@@ -10,8 +10,12 @@ mod gpu;
 mod output;
 #[cfg(target_arch = "wasm32")]
 mod panel;
+#[cfg(target_arch = "wasm32")]
+mod plots;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod quality;
+#[cfg(target_arch = "wasm32")]
+mod radio;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 #[cfg(target_arch = "wasm32")]
