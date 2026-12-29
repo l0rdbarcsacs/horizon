@@ -62,6 +62,12 @@ fn text(doc: &Document, id: &str, value: impl fmt::Display) {
     }
 }
 
+fn attr(doc: &Document, id: &str, name: &str, value: &str) {
+    if let Some(node) = doc.get_element_by_id(id) {
+        let _ = node.set_attribute(name, value);
+    }
+}
+
 fn input(doc: &Document, key: &str) -> Option<HtmlInputElement> {
     doc.get_element_by_id(&format!("dial-{key}"))?
         .dyn_into()
@@ -94,10 +100,12 @@ impl Dial {
         } = self;
         write!(
             html,
-            "<label class='field' for='dial-{key}'><span>{name}</span>\
+            "<label class='field instrument-dial' for='dial-{key}'><span>{name}</span>\
             <output id='hz-{key}' for='dial-{key}' aria-live='off'>{self}</output>\
+            <span class='dial-track'><svg aria-hidden='true' viewBox='0 0 200 6' preserveAspectRatio='none'>\
+            <path d='M0 0v6M20 0v3M40 0v3M60 0v3M80 0v3M100 0v6M120 0v3M140 0v3M160 0v3M180 0v3M200 0v6'/></svg>\
             <input type='range' id='dial-{key}' data-key='{key}' aria-label='{name}' \
-            min='{min}' max='{max}' step='{step}' value='{value}'></label>"
+            min='{min}' max='{max}' step='{step}' value='{value}'></span></label>"
         )
         .unwrap();
     }
@@ -119,11 +127,21 @@ impl Dial {
     }
 }
 
-fn angle(key: &'static str, name: &'static str, radians: f64, min: f64, max: f64) -> Dial {
-    let mut value = radians.to_degrees();
-    if min == -180.0 && !(-180.0..=180.0).contains(&value) {
-        value = (value + 180.0).rem_euclid(360.0) - 180.0;
+fn signed_degrees(radians: f64) -> f64 {
+    let value = radians.to_degrees();
+    if (-180.0..=180.0).contains(&value) {
+        value
+    } else {
+        (value + 180.0).rem_euclid(360.0) - 180.0
     }
+}
+
+fn angle(key: &'static str, name: &'static str, radians: f64, min: f64, max: f64) -> Dial {
+    let value = if min == -180.0 {
+        signed_degrees(radians)
+    } else {
+        radians.to_degrees()
+    };
     Dial {
         key,
         name,
@@ -244,28 +262,196 @@ fn metric(spin: f64) -> &'static str {
 
 fn mass_scale(mass: f64, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>)) {
     if mass >= 1e9 {
-        emit(
-            "mass",
-            "Mass",
-            format_args!("{:.4} × 10⁹ M_sun", mass / 1e9),
-        );
+        emit("mass", "Mass", format_args!("{:.4} × 10⁹ M⊙", mass / 1e9));
     } else if mass >= 1e6 {
-        emit(
-            "mass",
-            "Mass",
-            format_args!("{:.4} × 10⁶ M_sun", mass / 1e6),
-        );
+        emit("mass", "Mass", format_args!("{:.4} × 10⁶ M⊙", mass / 1e6));
     } else {
-        emit("mass", "Mass", format_args!("{mass:.2} M_sun"));
+        emit("mass", "Mass", format_args!("{mass:.2} M⊙"));
     }
 }
 
-fn spacetime(html: &mut String, frame: &Frame) {
-    html.push_str("<section class='section'><h2>Spacetime</h2>");
-    row(html, "metric", "Metric", metric(frame.cam.spin));
-    mass_scale(frame.mass, |id, label, v| row(html, id, label, v));
+// Linear Boyer–Lindquist coordinate plots, not a Euclidean embedding. The
+// equatorial projection and the meridian at the observer's φ share one scale.
+struct OrbitMap {
+    grid: u32,
+    projected: f64,
+    height: f64,
+    azimuth: f64,
+    polar: f64,
+}
+
+impl OrbitMap {
+    fn grid_step(c: &Camera) -> u32 {
+        // The +φ ISCO never exceeds 9 r_g. Three equal intervals and discrete
+        // zoom stops keep radial motion visible, including during a drop.
+        let extent = if c.radius >= 9.0 {
+            c.radius
+        } else {
+            c.radius.max(isco(c.spin))
+        };
+        [1, 2, 3, 4, 6, 10, 15, 20, 30]
+            .into_iter()
+            .find(|&n| extent <= f64::from(3 * n))
+            .unwrap_or(40)
+    }
+
+    fn new(c: &Camera) -> Self {
+        let grid = Self::grid_step(c);
+        let r = c.radius * 25.0 / f64::from(grid);
+        let (sin, cos) = c.inclination.sin_cos();
+        Self {
+            grid,
+            projected: r * sin,
+            height: -r * cos,
+            azimuth: signed_degrees(c.azimuth),
+            polar: c.inclination.to_degrees(),
+        }
+    }
+
+    fn plan(&self) -> String {
+        let (sin, cos) = self.azimuth.to_radians().sin_cos();
+        format!(
+            "M75 0A75 75 0 0 {} {:.3} {:.3}M0 0L{:.3} {:.3}",
+            u8::from(self.azimuth < 0.0),
+            75.0 * cos,
+            -75.0 * sin,
+            self.projected * cos,
+            -self.projected * sin
+        )
+    }
+
+    fn side(&self) -> String {
+        let (sin, cos) = self.polar.to_radians().sin_cos();
+        format!(
+            "M0 -75A75 75 0 0 1 {:.3} {:.3}M0 0L{:.3} {:.3}",
+            75.0 * sin,
+            -75.0 * cos,
+            self.projected,
+            self.height
+        )
+    }
+
+    fn drop_line(&self) -> String {
+        format!("M{:.3} 0V{:.3}", self.projected, self.height)
+    }
+
+    fn write(&self, html: &mut String, spin: f64) {
+        write!(html, "<figure class='orbit-map'>\
+            <div class='orbit-scale'><span class='orbit-key'>Observer</span>\
+            <svg viewBox='0 0 25 8' preserveAspectRatio='none' aria-hidden='true'><path d='M0 0v8M0 4h25M25 0v8'/></svg>\
+            <span>Grid <span id='hz-grid'>{}</span> r<sub>g</sub></span></div>\
+            <svg class='orbit-view' viewBox='0 0 280 172' role='img' \
+            aria-label='Observer seen from above the equator and in a side section through the polar axis'>\
+            <defs><g id='hz-quadrant'>\
+            <path class='orbit-grid' d='M0 -25A25 25 0 0 1 25 0M0 -50A50 50 0 0 1 50 0M0 -75A75 75 0 0 1 75 0M0 0V-81'/>\
+            <path id='hz-tick' d='M0 -77v-2'/><use href='#hz-tick' transform='rotate(10)'/>\
+            <use href='#hz-tick' transform='rotate(20)'/><path d='M0 -77v-5' transform='rotate(30)'/>\
+            <use href='#hz-tick' transform='rotate(40)'/><use href='#hz-tick' transform='rotate(50)'/>\
+            <path d='M0 -77v-5' transform='rotate(60)'/><use href='#hz-tick' transform='rotate(70)'/>\
+            <use href='#hz-tick' transform='rotate(80)'/></g>\
+            <g id='hz-half-grid'><use href='#hz-quadrant'/><use href='#hz-quadrant' transform='rotate(90)'/></g>\
+            <marker id='hz-eye' markerUnits='userSpaceOnUse' markerWidth='12' markerHeight='12' refX='6' refY='6'>\
+            <circle cx='6' cy='6' r='5' fill='var(--ground)' stroke='var(--accent)'/>\
+            <circle cx='6' cy='6' r='2.6' fill='var(--accent)' stroke='none'/></marker></defs>\
+            <g transform='translate(86 86)'>\
+            <use href='#hz-half-grid'/><use href='#hz-half-grid' transform='rotate(180)'/>",
+            self.grid).unwrap();
+        let rings = landmarks(spin);
+        for (key, _, radius) in rings {
+            let r = radius * 25.0 / f64::from(self.grid);
+            write!(
+                html,
+                "<circle class='orbit-{key}' id='hz-ring-{key}' r='{r:.3}'/>"
+            )
+            .unwrap();
+        }
+        write!(html, "<path class='orbit-vector' id='hz-plan' marker-end='url(#hz-eye)' d='{}'/></g>\
+            <g text-anchor='end'><text x='186' y='90'>0°</text>\
+            <text x='186' y='16'>+z</text><text x='186' y='164'>−z</text></g>\
+            <g transform='translate(193 86)'>\
+            <use href='#hz-half-grid'/><path class='orbit-grid' d='M0 0V81'/>\
+            <path class='orbit-drop' id='hz-drop' d='{}'/>\
+            <use href='#hz-ring-horizon'/>\
+            <path class='orbit-vector' id='hz-side' marker-end='url(#hz-eye)' d='{}'/></g></svg>\
+            <div class='orbit-angles'><span>Azimuth <output id='hz-plan-angle' aria-live='off'>{:.1}°</output></span>\
+            <span>Inclination <output id='hz-side-angle' aria-live='off'>{:.1}°</output></span></div>\
+            <figcaption>Coordinate view, not angular size.</figcaption></figure>\
+            <dl class='orbit-radii'>",
+            self.plan(), self.drop_line(), self.side(), self.azimuth, self.polar).unwrap();
+        for (key, label, r) in rings {
+            html.push_str("<div><dt><svg viewBox='0 0 16 12' aria-hidden='true'>");
+            if key == "horizon" {
+                html.push_str("<circle class='orbit-horizon' cx='8' cy='6' r='4'/>");
+            } else {
+                write!(html, "<path class='orbit-{key}' d='M0 6h16'/>").unwrap();
+            }
+            write!(html, "</svg>{label}</dt><dd><output id='hz-{key}' aria-live='off'>{r:.3}</output> r<sub>g</sub></dd></div>").unwrap();
+        }
+        html.push_str("</dl>");
+    }
+
+    fn sync(doc: &Document, c: &Camera, previous: &Camera) {
+        let moved = c.radius != previous.radius || c.inclination != previous.inclination;
+        let rotated = c.azimuth != previous.azimuth;
+        let spun = c.spin != previous.spin;
+        if !(moved || rotated || spun) {
+            return;
+        }
+        let map = Self::new(c);
+        let zoomed = (spun || c.radius != previous.radius) && map.grid != Self::grid_step(previous);
+        if zoomed {
+            text(doc, "grid", map.grid);
+        }
+        if zoomed || spun {
+            for (key, _, radius) in landmarks(c.spin) {
+                let r = radius * 25.0 / f64::from(map.grid);
+                attr(doc, &format!("hz-ring-{key}"), "r", &format!("{r:.3}"));
+                if spun {
+                    text(doc, key, format_args!("{radius:.3}"));
+                }
+            }
+        }
+        if rotated || moved || zoomed {
+            attr(doc, "hz-plan", "d", &map.plan());
+        }
+        if rotated {
+            text(doc, "plan-angle", format_args!("{:.1}°", map.azimuth));
+        }
+        if moved || zoomed {
+            attr(doc, "hz-side", "d", &map.side());
+            attr(doc, "hz-drop", "d", &map.drop_line());
+        }
+        if c.inclination != previous.inclination {
+            text(doc, "side-angle", format_args!("{:.1}°", map.polar));
+        }
+    }
+}
+
+fn landmarks(spin: f64) -> [(&'static str, &'static str, f64); 3] {
+    [
+        ("horizon", "Horizon", horizon(spin)),
+        ("photon", "Photon orbit", photon_radius(spin)),
+        ("isco", "ISCO", isco(spin)),
+    ]
+}
+
+fn spacetime(html: &mut String, frame: &Frame, flight: bool) {
+    write!(
+        html,
+        "<section class='section instrument-space'><div class='metric-line'><h2>Spacetime</h2>\
+        <output id='hz-metric' aria-label='Metric' aria-live='off'>{}</output></div>",
+        metric(frame.cam.spin)
+    )
+    .unwrap();
+    if flight {
+        OrbitMap::new(&frame.cam).write(html, frame.cam.spin);
+    }
     frame.spin().write(html);
-    write!(html, "<details><summary>Mass and units</summary>\
+    html.push_str("<details class='mass-control'><summary><span>Mass and units</span>");
+    mass_scale(frame.mass, |_, _, v| {
+        write!(html, "<output id='hz-mass' aria-live='off'>{v}</output>").unwrap()
+    });
+    write!(html, "</summary>\
         <label class='field'><span>Solar masses</span>\
         <input type='number' data-key='mass' min='1' max='100000000000' step='any' value='{}'></label>", frame.mass).unwrap();
     group(
@@ -280,17 +466,21 @@ fn spacetime(html: &mut String, frame: &Frame) {
         ],
     );
     units(frame.mass, |id, label, v| row(html, id, label, v));
-    html.push_str("<p class='hint'>Mass sets the length and time scales. The view uses gravitational radii.</p></details></section>");
+    html.push_str("<p class='hint'>Mass sets the physical scale. One gravitational radius is GM/c². Light travels that distance in one t<sub>g</sub>.</p>");
+    if flight {
+        html.push_str("<p class='hint'>Both plots use the same linear coordinate scale. Left: projection onto the equator, with azimuth increasing counterclockwise. Right: radius and inclination from +z. The rings mark the outer horizon, the equatorial photon orbit and the innermost stable circular orbit (ISCO). Both orbits follow increasing azimuth (+φ). Close rings can overlap.</p>");
+    }
+    html.push_str("</details></section>");
 }
 
 fn units(mass: f64, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>)) {
     let seconds = tg(mass);
     emit(
         "rg",
-        "1 r_g",
+        "1 r<sub>g</sub>",
         format_args!("{:.6e} km", seconds * 299_792.458),
     );
-    emit("tg", "1 t_g", format_args!("{seconds:.6e} s"));
+    emit("tg", "1 t<sub>g</sub>", format_args!("{seconds:.6e} s"));
 }
 
 fn camera(html: &mut String, s: &State, frame: &Frame) {
@@ -329,17 +519,6 @@ fn camera(html: &mut String, s: &State, frame: &Frame) {
 
 fn observables(c: &Camera, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>)) {
     let a = c.spin;
-    emit(
-        "horizon",
-        "Outer horizon",
-        format_args!("{:.3} r_g", horizon(a)),
-    );
-    emit(
-        "photon",
-        "Photon orbit (+φ)",
-        format_args!("{:.3} r_g", photon_radius(a)),
-    );
-    emit("isco", "ISCO (+φ)", format_args!("{:.3} r_g", isco(a)));
     if a == 0.0 && c.velocity == 0.0 && c.radial == 0.0 {
         emit(
             "shadow",
@@ -359,6 +538,16 @@ fn observables(c: &Camera, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>))
 
 fn measurements(html: &mut String, s: &State) {
     html.push_str("<section class='section'><h2>Observables</h2>");
+    if s.mode != "flight" {
+        for (key, label, radius) in landmarks(s.cam.spin) {
+            let name = if key == "horizon" {
+                "Outer horizon".into()
+            } else {
+                format!("{label} (+φ)")
+            };
+            row(html, key, &name, format_args!("{radius:.3} r_g"));
+        }
+    }
     observables(&s.cam, |id, label, v| row(html, id, label, v));
     if s.mode == "lab" || s.mode == "observatory" {
         html.push_str("<p class='hint'>The angular shadow radius applies to a static Schwarzschild observer. Orbit radii refer to increasing equatorial azimuth.</p>");
@@ -391,7 +580,7 @@ fn render_controls(html: &mut String, s: &State, frame: &Frame) {
         if s.scientific { "1" } else { "0" },
         &[("0", "Cinematic"), ("1", "Scientific")],
     );
-    html.push_str("<p class='hint'>Cinematic uses stylized thermal emission. Scientific uses a dimensionless Page–Thorne disk profile with zero torque at the ISCO. The observed bolometric intensity scales as g⁴, where g is the observed-to-emitted frequency ratio. Neither mode simulates GRMHD.</p>");
+    html.push_str("<details><summary>Emission model</summary><p class='hint'>Cinematic uses stylized thermal emission. Scientific uses a dimensionless Page–Thorne disk profile with zero torque at the ISCO. The observed bolometric intensity scales as g⁴, where g is the observed-to-emitted frequency ratio. Neither mode simulates GRMHD.</p></details>");
     frame.exposure().write(html);
     select(
         html,
@@ -400,6 +589,15 @@ fn render_controls(html: &mut String, s: &State, frame: &Frame) {
         s.disk,
         &["Off", "Opaque", "Optically thin"],
     );
+    html.push_str("<button type='button' class='button' data-action='export' aria-haspopup='dialog' aria-controls='export-dialog'>Export snapshot</button></section>");
+}
+
+fn quality(html: &mut String, s: &State) {
+    html.push_str(
+        "<div class='section instrument-quality'>\
+        <svg class='icon' aria-hidden='true' viewBox='0 0 24 24'>\
+        <path d='M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5M8 8h8v8H8zM12 8v8M8 12h8'/></svg>",
+    );
     select(
         html,
         "quality",
@@ -407,7 +605,7 @@ fn render_controls(html: &mut String, s: &State, frame: &Frame) {
         s.quality,
         &["Fast", "Balanced", "High"],
     );
-    html.push_str("<button type='button' class='button' data-action='export' aria-haspopup='dialog' aria-controls='export-dialog'>Export snapshot</button></section>");
+    html.push_str("</div>");
 }
 
 pub fn html(s: &State) -> String {
@@ -424,6 +622,7 @@ pub fn html(s: &State) -> String {
             return html;
         }
         "lab" => {
+            quality(&mut html, s);
             let hidden = if frame.traced { " hidden" } else { "" };
             write!(html, "<section class='section' id='hz-pick'{hidden}><h2>Photon inspector</h2>\
                 <p class='hint'>Tap a point in the image to pause and trace the photon backwards. Try the bright rim, then the dark center.</p></section>").unwrap();
@@ -434,25 +633,27 @@ pub fn html(s: &State) -> String {
             clocks(s, |id, label, v| row(&mut html, id, label, v));
             frame.reference().write(&mut html);
             html.push_str("<p class='hint'>Compare the camera clock with a zero angular momentum observer (ZAMO) on the equator.</p></section>");
-            spacetime(&mut html, &frame);
+            spacetime(&mut html, &frame, false);
             camera(&mut html, s, &frame);
             measurements(&mut html, s);
             render_controls(&mut html, s, &frame);
         }
         "cinema" => {
+            quality(&mut html, s);
             html.push_str("<section class='section'><h2>Camera path</h2><p class='hint'>Play the flyby or scrub the timeline. Pause to frame a shot before exporting.</p></section>");
             render_controls(&mut html, s, &frame);
             camera(&mut html, s, &frame);
-            spacetime(&mut html, &frame);
+            spacetime(&mut html, &frame, false);
             measurements(&mut html, s);
         }
         _ => {
+            quality(&mut html, s);
             if s.mode == "observatory" {
                 camera(&mut html, s, &frame);
                 measurements(&mut html, s);
-                spacetime(&mut html, &frame);
+                spacetime(&mut html, &frame, false);
             } else {
-                spacetime(&mut html, &frame);
+                spacetime(&mut html, &frame, true);
                 camera(&mut html, s, &frame);
                 measurements(&mut html, s);
             }
@@ -514,6 +715,13 @@ pub fn update(s: &State) {
     }
     if s.mode == "experiments" {
         return;
+    }
+    if s.mode == "flight" {
+        OrbitMap::sync(&doc, &c, &old);
+    } else if c.spin != old.spin {
+        for (key, _, r) in landmarks(c.spin) {
+            text(&doc, key, format_args!("{r:.3} r_g"));
+        }
     }
     if c.spin != old.spin {
         frame.spin().sync(&doc, &last.spin());
@@ -737,11 +945,6 @@ pub fn project(s: &State) {
     };
     let view = Projection::new(s);
     let scale = view.scale(point);
-    let attr = |id, name, value: &str| {
-        if let Some(node) = doc.get_element_by_id(id) {
-            let _ = node.set_attribute(name, value);
-        }
-    };
     if let Some(path) = doc.get_element_by_id("hz-path") {
         let angle = view.angle.to_string();
         if path.get_attribute("data-angle").as_deref() != Some(angle.as_str()) {
@@ -750,13 +953,14 @@ pub fn project(s: &State) {
             text(&doc, "rotation", rotation(s.rotation));
         }
     }
-    attr("hz-world", "transform", &format!("scale({scale})"));
+    attr(&doc, "hz-world", "transform", &format!("scale({scale})"));
     attr(
+        &doc,
         "hz-origin",
         "transform",
         &view.marker(&trace.points[0], scale),
     );
-    attr("hz-marker", "transform", &view.marker(point, scale));
+    attr(&doc, "hz-marker", "transform", &view.marker(point, scale));
     text(&doc, "sample", format_args!("{n} / {}", trace.points.len()));
     sample_values(point, |id, _, v| text(&doc, id, v));
 }

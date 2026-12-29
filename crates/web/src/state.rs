@@ -385,6 +385,34 @@ impl State {
         self.sync_observer();
     }
 
+    /// A view is a new launch event, even when already in Flight. Keep the
+    /// actual lens in the camera so links, ray picks and exports agree.
+    pub(crate) fn scene(&mut self, name: &str) {
+        let camera = |spin, radius, inclination: f64, fov: f64| Camera {
+            spin,
+            radius,
+            inclination: inclination.to_radians(),
+            fov: fov.to_radians(),
+            ..Camera::default()
+        };
+        self.cam = match name {
+            "classic" => Camera::default(),
+            "pole" => camera(0.6, 32.0, 12.0, 61.0),
+            "kerr" => camera(0.96, 18.0, 65.0, 56.0),
+            "rim" => camera(0.0, 34.0, 87.0, 34.0),
+            _ => return,
+        };
+        "flight".clone_into(&mut self.mode);
+        "zamo".clone_into(&mut self.observer);
+        self.invalidate();
+        self.reset_clocks();
+        self.auto_flash_fov = false;
+        self.disk = 1;
+        self.scientific = false;
+        self.exposure = 1.0;
+        self.sync_observer();
+    }
+
     fn change_mode(&mut self, mode: &str) {
         if self.mode == mode && mode != "experiments" {
             return;
@@ -458,6 +486,27 @@ impl State {
             _ => {}
         }
         let Some(x) = number(value) else { return };
+        if key == "aim" && self.mode == "experiments" {
+            // Preset impact parameters describe both angles of the center
+            // ray, even after the user has looked up or down.
+            self.set("pitch", if self.experiment == 6 { "-6.5" } else { "0" });
+            self.set("yaw", value);
+            return;
+        }
+        self.set_number(key, x);
+    }
+
+    /// Continuous camera input is already numeric. Guided setups still use
+    /// the same per-experiment restrictions as their panel and URL controls.
+    pub(crate) fn adjust(&mut self, key: &str, value: f64) {
+        if self.mode == "experiments" {
+            self.set(key, &value.to_string());
+        } else if value.is_finite() {
+            self.set_number(key, value);
+        }
+    }
+
+    fn set_number(&mut self, key: &str, x: f64) {
         match key {
             "mass" => self.mass = x.clamp(1.0, 1e11),
             "reference_radius" => {
@@ -493,12 +542,6 @@ impl State {
                     _ => self.cam.inclination = x.clamp(1.0, 179.0).to_radians(),
                 }
                 self.reframe();
-            }
-            "aim" if self.mode == "experiments" => {
-                // Preset impact parameters describe both angles of the center
-                // ray, even after the user has looked up or down.
-                self.set("pitch", if self.experiment == 6 { "-6.5" } else { "0" });
-                self.set("yaw", value);
             }
             "azimuth" | "yaw" | "pitch" | "fov" => {
                 let old = self.cam;

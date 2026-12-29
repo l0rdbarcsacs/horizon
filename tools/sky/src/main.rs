@@ -4,10 +4,12 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-const WIDTH: usize = 1280;
-const HEIGHT: usize = 640;
+const WIDTH: usize = 2048;
+const HEIGHT: usize = 1024;
 const STEP: f64 = PI / HEIGHT as f64;
-const FLUX_AT_THREE: f64 = 1.25;
+// Peak-channel flux in equatorial texel areas: 3.2 * STEP² preserves the
+// original V=3 solid-angle integral of 1.25 * (π / 640)².
+const FLUX_AT_THREE: f64 = 3.2;
 
 type Rgb = [f64; 3];
 
@@ -38,6 +40,33 @@ fn pack(rgb: Rgb) -> [u8; 4] {
     [r, g, b, (exponent + 32.0) as u8]
 }
 
+/// High nibble: black texels to skip. Low nibble: verbatim RGBE texels.
+/// Either run can continue in the next span, including across row boundaries.
+fn write_spans(
+    mut writer: impl Write,
+    texels: impl Iterator<Item = [u8; 4]>,
+) -> std::io::Result<()> {
+    let mut texels = texels.peekable();
+    let mut literals = [[0; 4]; 15];
+    while texels.peek().is_some() {
+        let mut skip = 0;
+        while skip < 15 && texels.next_if_eq(&[0; 4]).is_some() {
+            skip += 1;
+        }
+        let mut count = 0;
+        while count < literals.len() {
+            let Some(pixel) = texels.next_if(|p| *p != [0; 4]) else {
+                break;
+            };
+            literals[count] = pixel;
+            count += 1;
+        }
+        writer.write_all(&[(skip << 4) | count as u8])?;
+        writer.write_all(literals[..count].as_flattened())?;
+    }
+    Ok(())
+}
+
 struct Atlas {
     pixels: Vec<Rgb>,
     kernel: Vec<(usize, f64)>,
@@ -53,11 +82,15 @@ impl Atlas {
 
     fn add(&mut self, ra_hours: f64, dec_deg: f64, mag: f64, rgb: Rgb) {
         let flux = FLUX_AT_THREE * 10.0_f64.powf(0.4 * (3.0 - mag));
-        // A subpixel core gives ~0.6 at V=3 after reconstruction. Broaden only
-        // brighter sources (Sirius ~10) rather than clipping their energy.
-        let variance = 0.42_f64.powi(2) + (flux - FLUX_AT_THREE).max(0.0) / (TAU * 13.5);
+        // Resolve bright cores across neighbouring samples, even when a star
+        // falls exactly on a texel. Keep faint stars compact; above V=3 flux,
+        // grow the PSF area rather than clipping (Sirius peaks near 10).
+        let visibility = (flux / FLUX_AT_THREE).sqrt().min(1.0);
+        let variance = 0.48_f64.powi(2)
+            + (0.75_f64.powi(2) - 0.48_f64.powi(2)) * visibility
+            + (flux - FLUX_AT_THREE).max(0.0) / (TAU * 12.0);
         let sigma_sq = variance * STEP * STEP;
-        let radius = 3.0 * sigma_sq.sqrt();
+        let radius = (2.3 + 0.7 * visibility) * sigma_sq.sqrt();
         let limit = (0.5 * radius).sin().powi(2);
         let dec = dec_deg.to_radians();
         let cos_dec = dec.cos();
@@ -82,7 +115,10 @@ impl Atlas {
             for x in left..=right {
                 let half_lon = (x as f64 - cx) * STEP * 0.5;
                 let hav = vertical + scale * half_lon.sin().powi(2);
-                let weight = (-2.0 * hav / sigma_sq).exp();
+                // Taper the Gaussian smoothly to zero at its angular cutoff.
+                // A hard cutoff makes neighbours blink in at subpixel offsets.
+                let edge = (3.0 * (limit - hav) / limit).clamp(0.0, 1.0);
+                let weight = (-2.0 * hav / sigma_sq).exp() * edge * edge * (3.0 - 2.0 * edge);
                 let index = y * WIDTH + x.rem_euclid(WIDTH as i32) as usize;
                 self.kernel.push((index, weight));
                 integral += weight * area;
@@ -161,9 +197,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("no stellar photometry found".into());
     }
     let mut writer = BufWriter::new(File::create(destination)?);
-    for pixel in atlas.pixels {
-        writer.write_all(&pack(pixel))?;
-    }
+    write_spans(&mut writer, atlas.pixels.into_iter().map(pack))?;
     writer.flush()?;
     eprintln!("Baked {count} HYG stars into {WIDTH} x {HEIGHT} RGBE texels");
     Ok(())
@@ -172,6 +206,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bright_cores_are_resolved_at_texel_centres_and_corners() {
+        let mut atlas = Atlas::new();
+        let half_step = STEP.to_degrees() * 0.5;
+        atlas.add(6.0 + half_step / 15.0, -half_step, -1.46, [1.0; 3]);
+        atlas.add(12.0, 0.0, -1.46, [1.0; 3]);
+        let row = WIDTH * (HEIGHT / 2);
+        let centre = row + WIDTH / 4;
+        let peak = atlas.pixels[centre][0];
+        let neighbour = atlas.pixels[centre + 1][0];
+        let diagonal = atlas.pixels[centre + WIDTH + 1][0];
+        let corner = atlas.pixels[row + WIDTH / 2][0];
+        assert!((8.0..12.0).contains(&peak), "{peak}");
+        assert!(peak > neighbour && neighbour > diagonal && diagonal > 0.6 * peak);
+        assert!((0.9..1.0).contains(&(corner / peak)), "{corner} vs {peak}");
+    }
 
     #[test]
     fn wrapped_polar_and_coincident_sources_preserve_integrated_flux() {

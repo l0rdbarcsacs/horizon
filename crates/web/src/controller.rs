@@ -2,7 +2,7 @@ use crate::{experiments, output, panel, runtime, state::State};
 use horizon_physics::{ray, tg};
 use leptos::{
     mount::mount_to,
-    prelude::{ArcRwSignal, Get, Set},
+    prelude::{ArcRwSignal, Get, GetUntracked, Set},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -117,6 +117,7 @@ struct App {
     engine: ArcRwSignal<(&'static str, u32, u32)>,
     resolution: (u32, u32),
     motion: Option<MediaQueryList>,
+    focus_return: Option<HtmlElement>,
     keys: BTreeSet<String>,
     contacts: Vec<Contact>,
     dragging: bool,
@@ -167,6 +168,7 @@ impl App {
             }),
             resolution: (0, 0),
             motion,
+            focus_return: None,
             keys: BTreeSet::new(),
             contacts: Vec::new(),
             dragging: false,
@@ -203,6 +205,61 @@ impl App {
         let open = open && toggle.client_width() > 0;
         class(&document().body().unwrap_throw(), "panel-open", open);
         flag(&toggle, "aria-expanded", open);
+    }
+
+    fn focus_layout(&mut self, active: bool) {
+        self.clear_input();
+        let button = self
+            .stage
+            .query_selector("[data-action=focus]")
+            .unwrap_throw()
+            .unwrap_throw();
+        flag(&button, "aria-pressed", active);
+        let title = if active {
+            "Exit focus view (F or Esc)"
+        } else {
+            "Enter focus view (F)"
+        };
+        button.set_attribute("title", title).unwrap_throw();
+        class(&document().body().unwrap_throw(), "focus-view", active);
+        self.resize();
+    }
+
+    fn toggle_focus(&mut self) {
+        if let Some(previous) = self.focus_return.take() {
+            self.focus_layout(false);
+            // The panel can be rebuilt, or the canvas replaced on device loss.
+            if previous.is_connected() && previous.offset_width() > 0 {
+                let _ = previous.focus();
+            } else {
+                let _ = element("sky").focus();
+            }
+            return;
+        }
+        let previous = document()
+            .active_element()
+            .filter(|el| el.tag_name() != "BODY")
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+            .unwrap_or_else(|| element("sky"));
+        let toggle = element("panel-toggle");
+        self.focus_return = Some(
+            if self.panel.contains(Some(&previous)) && toggle.client_width() > 0 {
+                toggle
+            } else {
+                previous
+            },
+        );
+        self.sheet(false);
+        self.focus_layout(true);
+        // Give Space and Enter to the live canvas, not a now-hidden control.
+        let _ = element("sky").focus();
+    }
+
+    fn reveal_inspector(&mut self) {
+        if self.focus_return.take().is_some() {
+            self.focus_layout(false);
+        }
+        let _ = element("sky").focus();
     }
 
     fn rebuild(&mut self, top: bool) {
@@ -251,13 +308,20 @@ impl App {
 
     fn instruments(&mut self, now: f64) {
         let s = &self.state;
-        self.timeline.set_value_as_number(s.time);
-        self.clock.set(s.time);
-        self.proper.set(s.proper * tg(s.mass));
-        self.readout.set((s.cam.radius, s.cam.fov.to_degrees()));
-        panel::update(s);
+        // Read geometry before changing any controls. The optical overlay
+        // still tracks the camera when the instrument panels are hidden.
         let aspect = self.stage.client_width() as f64 / self.stage.client_height().max(1) as f64;
         let html = panel::overlay(s, aspect);
+        if self.focus_return.is_none() {
+            self.timeline.set_value_as_number(s.time);
+            self.clock.set(s.time);
+            self.proper.set(s.proper * tg(s.mass));
+            let readout = (s.cam.radius, s.cam.fov.to_degrees());
+            if self.readout.get_untracked() != readout {
+                self.readout.set(readout);
+            }
+            panel::update(s);
+        }
         if html != self.overlay_html {
             self.overlay.set_inner_html(&html);
             self.overlay_html = html;
@@ -355,7 +419,8 @@ impl App {
             // A reproducible moving view exercises the geodesic pass, not just the cached shade pass.
             self.benchmark_time += dt;
             let pan = 0.14 * (self.benchmark_time * 1.2).sin();
-            self.adjust("yaw", (self.state.cam.velocity.asin() + pan).to_degrees());
+            self.state
+                .adjust("yaw", (self.state.cam.velocity.asin() + pan).to_degrees());
         } else if !self.keys.is_empty() {
             self.fly(dt.min(0.1));
         }
@@ -464,6 +529,21 @@ impl App {
         let value = attr(button, "data-value");
         match action {
             "play" => self.toggle(),
+            "focus" => self.toggle_focus(),
+            "scene" => {
+                close_dialog(button);
+                self.clear_input();
+                self.last_frame = None;
+                if self.state.perf.running() {
+                    self.state.perf = output::Perf::default();
+                    self.state.playing = false;
+                }
+                self.state.scene(&value);
+                if self.motion.as_ref().is_some_and(MediaQueryList::matches) {
+                    self.state.playing = false;
+                }
+                self.rebuild(true);
+            }
             "panel" => self.sheet(
                 !document()
                     .body()
@@ -502,7 +582,7 @@ impl App {
                 }
                 self.sheet(false);
                 self.rebuild(true);
-                let _ = self.stage.focus();
+                self.reveal_inspector();
                 notice("Tap a photon to trace its path, or press Enter for the center.");
             }
             "benchmark" => {
@@ -521,8 +601,14 @@ impl App {
                 self.state.perf.start();
                 self.rebuild(false);
             }
-            "help" | "export" => {
+            "help" | "export" | "views" => {
                 self.clear_input();
+                if action == "views" {
+                    self.sheet(false);
+                }
+                // Pin the native dialog's return target even on platforms
+                // where a pointer click does not focus the invoking button.
+                let _ = button.unchecked_ref::<HtmlElement>().focus();
                 let dialog: HtmlDialogElement =
                     element(&format!("{action}-dialog")).unchecked_into();
                 if dialog.show_modal().is_err() {
@@ -555,17 +641,15 @@ impl App {
         }
         self.state.selected = Some([u, v]);
         self.state.trace = Some(ray::trace(&self.state.cam, u, v));
+        // Resolve the ray before changing aspect; auto-fit must not move it.
+        self.reveal_inspector();
         self.rebuild(true);
         self.sheet(true);
     }
 
-    fn adjust(&mut self, key: &str, value: f64) {
-        self.state.set(key, &value.to_string());
-    }
-
     fn zoom(&mut self, factor: f64) {
         let angle = (factor * (self.state.cam.fov * 0.5).tan()).atan() * 2.;
-        self.adjust("fov", angle.to_degrees());
+        self.state.adjust("fov", angle.to_degrees());
     }
 
     fn fly(&mut self, seconds: f64) {
@@ -580,16 +664,20 @@ impl App {
         let zoom = axis("Minus", "Equal");
         let cam = self.state.cam;
         if radial != 0. {
-            self.adjust("radius", cam.radius * (radial * 0.6).exp());
+            self.state
+                .adjust("radius", cam.radius * (radial * 0.6).exp());
         }
         if orbit != 0. {
-            self.adjust("azimuth", wrap(cam.azimuth.to_degrees() + orbit * 55.));
+            self.state
+                .adjust("azimuth", wrap(cam.azimuth.to_degrees() + orbit * 55.));
         }
         if yaw != 0. {
-            self.adjust("yaw", wrap(cam.yaw.to_degrees() + yaw * 45.));
+            self.state
+                .adjust("yaw", wrap(cam.yaw.to_degrees() + yaw * 45.));
         }
         if pitch != 0. {
-            self.adjust("pitch", cam.pitch.to_degrees() + pitch * 45.);
+            self.state
+                .adjust("pitch", cam.pitch.to_degrees() + pitch * 45.);
         }
         if zoom != 0. {
             self.zoom(zoom.exp());
@@ -632,13 +720,13 @@ impl App {
                 let unit = 150. / self.stage.client_height().max(1) as f64;
                 let cam = self.state.cam;
                 if old.x != point.x {
-                    self.adjust(
+                    self.state.adjust(
                         "azimuth",
                         wrap(cam.azimuth.to_degrees() + (old.x - point.x) * unit),
                     );
                 }
                 if old.y != point.y {
-                    self.adjust(
+                    self.state.adjust(
                         "inclination",
                         cam.inclination.to_degrees() + (old.y - point.y) * unit,
                     );
@@ -761,7 +849,19 @@ fn keyboard(event: Event) {
         "Enter" if matches!(el.id().as_str(), "stage" | "sky") && !event.repeat() => {
             APP.with_borrow_mut(|app| app.pick(0., 0.))
         }
-        "Escape" => APP.with_borrow(|app| app.sheet(false)),
+        "KeyF" => {
+            event.prevent_default();
+            if !event.repeat() {
+                APP.with_borrow_mut(App::toggle_focus);
+            }
+        }
+        "Escape" if !event.repeat() => APP.with_borrow_mut(|app| {
+            if app.focus_return.is_some() {
+                app.toggle_focus();
+            } else {
+                app.sheet(false);
+            }
+        }),
         "KeyW" | "KeyA" | "KeyS" | "KeyD" | "ArrowLeft" | "ArrowRight" | "ArrowUp"
         | "ArrowDown" | "Equal" | "Minus" => {
             event.prevent_default();

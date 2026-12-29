@@ -3,6 +3,9 @@ use crate::{Params, Vec2, Vec3, Vec4};
 #[cfg(target_arch = "spirv")]
 use spirv_std::num_traits::Float;
 
+#[path = "atmosphere.rs"]
+mod atmosphere;
+
 fn sat(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
 }
@@ -44,12 +47,102 @@ fn band(x: f32, phase: f32, rings: f32, cells: f32, footprint: f32) -> f32 {
     weight * (noise(x * rings + cells, unit(phase) * cells, cells) - 0.5)
 }
 
+// Twist the coordinates inside isolated eddies. Use tan(angle/2) for the
+// rotation; both displacement and slope vanish before the cell boundary.
+fn eddy(x: f32, phase: f32) -> Vec2 {
+    let u = x * 7.5;
+    let v = unit(phase) * 24.0;
+    let curl = hash(u.floor() + 37.0, v.floor()) - 0.5;
+    let dx = unit(u) - 0.5 + 0.14 * curl;
+    let dy = unit(v) - 0.5 - 0.12 * curl;
+    let falloff = (1.0 - 5.6 * (dx * dx + dy * dy)).max(0.0);
+    let t = 3.7 * curl * falloff * falloff;
+    Vec2::new(-(dy + t * dx) / 7.5, (dx - t * dy) / 24.0) * (2.0 * t / (1.0 + t * t))
+}
+
+// A luminous fold on a turbulent sheet, not another octave of density.
+// Broaden the crest before it becomes subpixel and fade the whole response,
+// rather than letting a flattened noise field turn into a bright surface.
+fn filament(x: f32, phase: f32, footprint: f32) -> f32 {
+    let weight = cubic(sat(1.42 - footprint * 84.0));
+    if weight <= 0.0 {
+        return 0.0;
+    }
+    let d = noise(x * 48.0 + 83.0, unit(phase) * 117.0, 117.0) - 0.56;
+    weight * (1.0 / (1.0 + (38.0 + 116.0 * weight) * d * d) - 0.36)
+}
+
+// Log-radius and azimuth in turns give the same aspect ratio at every
+// radius. The large plumes carry the smaller, more slowly slipping wisps.
+fn plasma(x: f32, phi: f32, age: f32, cone: f32, quality: f32) -> f32 {
+    let phase = phi - age / core::f32::consts::TAU + 0.13 * x;
+    let footprint = cone * (1.0 + 0.12 * age.abs());
+    let plume = band(x, phase, 5.7, 17.0, footprint);
+    let drift = phase + 0.013 * plume + 0.004 * age;
+    let roll = band(x + 0.055 * plume, drift, 12.9, 43.0, footprint);
+    let turn = eddy(x + 0.063 * plume, drift);
+    let stream = x + 0.082 * plume + 0.034 * roll + turn.x;
+    let azimuth = phase + 0.012 * roll + turn.y;
+    let wake = band(stream, azimuth, 24.7, 68.0, footprint);
+    let arc = stream + 0.018 * wake;
+    let swirl = azimuth + 0.005 * wake;
+    let braid = band(arc, swirl, 52.3, 91.0, footprint);
+    let knot = band(
+        arc + 0.009 * braid,
+        swirl - 0.003 * age,
+        46.0,
+        218.0,
+        footprint,
+    );
+    let folded = arc + 0.007 * knot + 0.006 * braid;
+    let sheet = filament(folded, swirl, footprint);
+    let thread = band(folded, swirl, 106.0, 163.0, footprint);
+    let mut fine = 0.68 * sheet + 0.73 * thread;
+    if quality > 0.5 {
+        fine += 0.59 * band(folded + 0.004 * thread, swirl, 192.0, 279.0, footprint);
+    }
+    if quality > 1.5 {
+        fine += 0.40 * band(folded, swirl + 0.002 * knot, 378.0, 421.0, footprint);
+    }
+    let cloud = 0.74 * plume + 0.69 * roll + 0.68 * wake;
+    cloud + 0.78 * braid + 0.67 * knot + (1.0 + 0.65 * knot) * fine
+}
+
+// Differential rotation would wind a single texture down to subpixel
+// rings. Overlap finite-lived realizations in *emission* time. A shared
+// lifetime across radii bounds shear; each parcel still moves at Ω(r).
+fn turbulence(p: &Params, h: Vec4, cone: f32) -> f32 {
+    let edge = p.disk.x;
+    let lifetime = 7.5 * (edge * edge.sqrt() + p.hole.x);
+    let clock = (p.view.w - h.w) / lifetime;
+    let epoch = clock.floor();
+    let t = clock - epoch;
+    let mix = cubic(sat(2.0 * t - 0.5));
+    let orbit = h.x * h.x.sqrt() + p.hole.x;
+    let travel = lifetime / orbit;
+    let x = (h.x / edge).ln();
+    // Reduce in radians before the fine angular octaves amplify roundoff.
+    let tau = core::f32::consts::TAU;
+    let phi = (h.y - tau * (h.y / tau).floor()) / tau;
+    let mut structure = 0.0;
+    if mix < 1.0 {
+        let a = x + 2.7 * unit(epoch * 0.618_034);
+        structure = (1.0 - mix) * plasma(a, phi, t * travel, cone, p.fx.y);
+    }
+    if mix > 0.0 {
+        let b = x + 2.7 * unit((epoch + 1.0) * 0.618_034);
+        structure += mix * plasma(b, phi, (t - 1.0) * travel, cone, p.fx.y);
+    }
+    // Preserve the contrast of the independent fields during the dissolve.
+    structure / (1.0 - 2.0 * mix * (1.0 - mix)).sqrt()
+}
+
 // Relative units: divide by the Newtonian peak for the same ISCO and
 // accretion rate, i.e. multiply the radial law by 7 (49/36)^3 r_isco^3.
 // This keeps both senses of rotation visible without fitting the GR peak.
 const PEAK_SCALE: f32 = 17.651_384;
 
-// Keep the cinematic temperature profile unchanged.
+// Newtonian zero-torque envelope used only by the cinematic disk.
 fn cinematic_flux(x: f32) -> f32 {
     PEAK_SCALE * x * x * x * (1.0 - x.sqrt()).max(0.0)
 }
@@ -121,10 +214,15 @@ fn scientific_flux(r: f32, isco: f32, spin: f32) -> f32 {
 // g^3 B_(nu/g)(T) = B_nu(g T); do NOT multiply this by another g^4.
 fn thermal(t: f32) -> Vec3 {
     let inv = core::f32::consts::LOG2_E / t.max(0.10);
+    let red = 55.0 / ((4.02 * inv).exp2() - 1.0);
+    let gold = 119.0 / ((5.50 * inv).exp2() - 1.0);
+    let blue = 265.0 / ((7.25 * inv).exp2() - 1.0);
+    // Overlapping passbands retain color in the receding copper shadows
+    // and let the hot strands approach ivory without a white clip.
     Vec3::new(
-        80.45 / ((4.40 * inv).exp2() - 1.0),
-        130.0 / ((5.65 * inv).exp2() - 1.0),
-        285.0 / ((7.60 * inv).exp2() - 1.0),
+        red,
+        0.13 * red + 0.87 * gold,
+        0.05 * red + 0.16 * gold + 0.94 * blue,
     )
 }
 
@@ -138,10 +236,6 @@ fn emission(p: &Params, h: Vec4, pixel: f32) -> Vec3 {
     }
 
     let f = cinematic_flux(p.disk.x / r);
-    let orbit = r * r.sqrt() + p.hole.x;
-    let age = (p.view.w - h.w) / orbit;
-    let log_r = (r / p.disk.x).ln();
-    let phase = (h.y - age) / core::f32::consts::TAU + 0.24 * log_r;
 
     // Project a pixel cone onto the emitting plane, including foreshortening.
     // This is an estimate (no screen derivatives in the shared CPU kernel).
@@ -150,119 +244,41 @@ fn emission(p: &Params, h: Vec4, pixel: f32) -> Vec3 {
     let height = ro * p.hole.z.cos();
     let d2 = (ro * ro + r * (r - 2.0 * projected)).max(0.0001);
     let dr = r - projected;
-    let cone = pixel * (d2 * (1.0 + dr * dr / (height * height + 0.055 * d2))).sqrt() / r;
-    let footprint = cone * (1.0 + 0.055 * age.abs() * r * r.sqrt() / orbit);
+    let cone = pixel * (d2 * (1.0 + dr * dr / (height * height + 0.095 * d2))).sqrt() / r;
+    let structure = turbulence(p, h, cone);
 
-    // Differential rotation shears the eddies. The larger cells displace
-    // much thinner striations rather than tinting a fixed pattern of rings.
-    let flow = band(log_r, phase, 6.0, 7.0, footprint);
-    let curl = band(
-        log_r + flow * 0.050,
-        phase + flow * 0.053,
-        15.0,
-        17.0,
-        footprint,
-    );
-    let x = log_r + flow * 0.045 + curl * 0.020;
-    let swirl = phase + 0.028 * curl;
-    let braid = band(x, swirl, 37.0, 21.0, footprint);
-    let thread = band(x + braid * 0.008, swirl, 83.0, 34.0, footprint);
-    let mut structure = 0.65 * flow + 0.78 * curl + 1.12 * braid + 0.96 * thread;
-    if p.fx.y > 0.5 {
-        structure += 0.73 * band(x + thread * 0.004, swirl, 173.0, 59.0, footprint);
-    }
-    if p.fx.y > 1.5 {
-        structure += 0.46 * band(x, swirl + 0.012 * braid, 351.0, 103.0, footprint);
-    }
-
-    // Dusty photosphere: bright compact strands embedded in a diffuse veil.
+    // The diffuse photosphere shines through the gaps between hot knots.
+    // Temper the rare overlap of several bright folds in scene-linear light.
     // The optical band fades well before the outer edge of the physical disk.
     let radius = r / (5.5 + 1.16 * p.disk.x);
     let r2 = radius * radius;
     let r4 = r2 * r2;
     let window = (0.035 + 0.965 / (1.0 + r4 * r4)) * cubic(sat(5.0 * (1.0 - r / p.disk.y)));
-    let temperature = h.z * f.sqrt().sqrt() * (1.0 + 0.12 * structure);
-    let density = (3.15 * structure).exp2();
-    thermal(temperature) * ((0.19 + 1.65 * density) * window)
+    let temperature = h.z * f.sqrt().sqrt() * (1.02 + 0.09 * structure);
+    let density = (2.85 * structure).exp2();
+    let radiance = 0.36 + 1.51 * density / (1.0 + 0.095 * density);
+    thermal(temperature) * (radiance * window)
 }
 
-// Orthographic charts overlap on the sphere. Weight out the limb of each
-// chart and use the spherical metric to keep the point spread circular.
-fn stars(x: f32, y: f32, z: f32, pixel: f32, richness: f32, scale: f32) -> Vec3 {
-    let weight = cubic(sat((z.abs() - 0.38) * 2.6));
-    if weight <= 0.0 {
-        return Vec3::ZERO;
+/// Fraction of the escaped sky visible through the first disk crossing.
+/// Only the cinematic photosphere thins out beyond the luminous disk.
+#[inline]
+pub fn sky_transmission(p: &Params, hit: Vec4) -> f32 {
+    if hit.x <= 0.0 || p.disk.w < 0.5 || p.disk.w > 1.5 {
+        return 1.0;
     }
-    let u = x * scale + if z > 0.0 { 53.0 } else { -137.0 };
-    let v = y * scale + scale * 2.0;
-    let i = u.floor();
-    let j = v.floor();
-    if hash(i, j) > richness {
-        return Vec3::ZERO;
+    if p.fx.x > 0.5 {
+        return 0.0;
     }
-    let dx = (u - i - 0.21 - 0.58 * hash(i + 91.0, j)) / scale;
-    let dy = (v - j - 0.21 - 0.58 * hash(i, j + 73.0)) / scale;
-    let dz = (dx * x + dy * y) / z;
-    let d2 = dx * dx + dy * dy + dz * dz;
-    let large = scale < 40.0;
-    let power = hash(i + 13.0, j + 131.0);
-    let p2 = power * power;
-    let bright = p2 * p2 * p2;
-    let width = if large { 0.00074 } else { 0.00036 };
-    let sigma = width * (1.0 + 0.52 * bright);
-    let variance = sigma * sigma + 0.19 * pixel * pixel;
-    // Keep unresolved field stars below the bright measured catalog sources.
-    let peak = if large {
-        0.084 + 0.45 * bright
-    } else {
-        0.041 + 0.33 * bright
-    };
-    let mut light = peak * sigma * sigma / variance * (-0.72135 * d2 / variance).exp2();
-    if large {
-        light += 0.010 * bright * (-0.72135 * d2 / (variance + 0.000005)).exp2();
-    }
-    // Suppress the tails before they meet a cell boundary on coarse displays.
-    let taper = cubic(sat((0.21 - d2.sqrt() * scale) * 25.0));
-    let tint = hash(i + 53.0, j - 29.0) - 0.56;
-    Vec3::new(
-        1.0 + tint * 0.72,
-        0.97 - tint * tint * 0.54,
-        1.0 - tint * 1.25,
-    ) * (light * weight * taper)
+    // Keep the larger luminous region of retrograde disks opaque longer.
+    let start = (15.0 + p.disk.x).max(18.0);
+    cubic(sat((hit.x - start) / (42.0 - start)))
 }
 
-fn sky(d: Vec3, pixel: f32) -> Vec3 {
-    // A tilted galactic plane. Noise lives in world space so that the same
-    // dust lanes and point sources appear in every lensed image of the sky.
-    let latitude = 0.112 * d.x + 0.365 * d.y + 0.924 * d.z;
-    let mut haze = Vec3::new(0.0030, 0.0042, 0.0064);
-    let mut richness = 0.16;
-    if latitude.abs() < 0.24 {
-        let along = 0.93 * d.y - 0.37 * d.z;
-        let t = latitude + 0.31 * d.x;
-        let cloud = noise(13.0 * along, 31.0 * t, 1024.0) - 0.5;
-        let grain = noise(61.0 * along, 119.0 * t, 1024.0) - 0.5;
-        let b = latitude + 0.055 * cloud + 0.018 * grain;
-        let lane = (1.0 - 0.83 * (-4900.0 * b * b).exp2()) * (-211.0 * b * b).exp2();
-        let dust = lane * (1.6 * cloud + 1.15 * grain).exp2();
-        richness += 0.42 * dust;
-        haze += Vec3::new(0.019, 0.022, 0.031) * dust;
-    }
-    let mut col = haze;
-    col += stars(d.x, d.y, d.z, pixel, richness, 91.0);
-    col += stars(d.y, d.z, d.x, pixel, richness, 83.0);
-    col += stars(d.z, d.x, d.y, pixel, richness, 97.0);
-    col += stars(d.x, d.y, d.z, pixel, 0.16, 23.0);
-    col += stars(d.y, d.z, d.x, pixel, 0.16, 27.0);
-    col += stars(d.z, d.x, d.y, pixel, 0.16, 21.0);
-    col
-}
-
-/// Linear HDR. Opaque surfaces stop at the first hit. In thin mode the
-/// map contains either another emitting crossing or the escaped direction.
+/// Linear HDR. Only thin disks can supply a second emitting crossing.
 pub fn radiance(p: &Params, uv: Vec2, hit: Vec4, back: Vec4) -> Vec3 {
     #[cfg(not(target_arch = "spirv"))]
-    let catalog = if back.w == 0.0 && !(p.disk.w == 1.0 && hit.x > 0.0) {
+    let catalog = if back.w == 0.0 && sky_transmission(p, hit) > 0.0 {
         crate::catalog::sample(Vec3::new(back.x, back.y, back.z))
     } else {
         Vec3::ZERO
@@ -280,16 +296,17 @@ pub fn radiance_with_stars(p: &Params, uv: Vec2, hit: Vec4, back: Vec4, stars: V
     let mut color = Vec3::ZERO;
     if p.disk.w > 0.5 && hit.x > 0.0 {
         color = emission(p, hit, pixel);
-        if p.disk.w < 1.5 {
-            return color;
-        }
     }
     if back.w > 0.0 && p.disk.w > 1.5 {
         color += emission(p, back, pixel);
     } else if back.w == 0.0 {
-        color += stars;
-        if p.fx.x <= 0.5 {
-            color += sky(Vec3::new(back.x, back.y, back.z), pixel);
+        let transmission = sky_transmission(p, hit);
+        if transmission > 0.0 {
+            let mut sky = stars;
+            if p.fx.x <= 0.5 {
+                sky += atmosphere::sky(Vec3::new(back.x, back.y, back.z), pixel);
+            }
+            color += sky * transmission;
         }
     }
     color
@@ -426,6 +443,56 @@ mod tests {
         assert_eq!(
             radiance_with_stars(&p, Vec2::ZERO, Vec4::ZERO, sky, star),
             star
+        );
+    }
+
+    #[test]
+    fn only_the_outer_cinematic_photosphere_feathers() {
+        let mut p = scene();
+        let hit = |r| Vec4::new(r, 0.2, 1.0, 50.0);
+        for isco in [1.0, 6.0, 9.0] {
+            p.disk.x = isco;
+            assert_eq!(sky_transmission(&p, hit(18.0)), 0.0);
+            let inner = sky_transmission(&p, hit(27.0));
+            let outer = sky_transmission(&p, hit(36.0));
+            assert!(0.0 < inner && inner < outer && outer < 1.0);
+            assert_eq!(sky_transmission(&p, hit(42.0)), 1.0);
+            assert_eq!(sky_transmission(&p, hit(p.disk.y)), 1.0);
+        }
+        p.fx.x = 1.0;
+        assert_eq!(sky_transmission(&p, hit(p.disk.y)), 0.0);
+        assert_eq!(sky_transmission(&p, Vec4::ZERO), 1.0);
+        for mode in [0.0, 2.0] {
+            p.disk.w = mode;
+            assert_eq!(sky_transmission(&p, hit(12.0)), 1.0);
+        }
+    }
+
+    #[test]
+    fn outer_disk_transmits_the_escaped_catalog_and_atmosphere_once() {
+        let mut p = scene();
+        // Sirius gives the host atlas lookup a nonzero signal.
+        let ra = 6.75248 * core::f32::consts::TAU / 24.0;
+        let dec = (-16.7161_f32).to_radians();
+        let sky = Vec4::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin(), 0.0);
+        let captured = Vec4::new(0.0, 0.0, 0.0, -1.0);
+        let field = radiance(&p, Vec2::ZERO, Vec4::ZERO, sky);
+        assert!(field.max_element() > 1.0);
+        for r in [30.0, 60.0] {
+            let hit = Vec4::new(r, 0.4, 1.0, 45.0);
+            let disk = radiance(&p, Vec2::ZERO, hit, captured);
+            let through = radiance(&p, Vec2::ZERO, hit, sky);
+            assert!((through - disk - field * sky_transmission(&p, hit)).length() < 0.00001);
+            for fate in [-1.0, -2.0] {
+                let back = Vec4::new(0.0, 0.0, 0.0, fate);
+                assert_eq!(radiance_with_stars(&p, Vec2::ZERO, hit, back, field), disk);
+            }
+        }
+        p.fx.x = 1.0;
+        let hit = Vec4::new(60.0, 0.4, 1.0, 45.0);
+        assert_eq!(
+            radiance_with_stars(&p, Vec2::ZERO, hit, sky, field),
+            radiance(&p, Vec2::ZERO, hit, captured)
         );
     }
 

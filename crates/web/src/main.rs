@@ -8,6 +8,8 @@ mod gpu;
 mod output;
 #[cfg(target_arch = "wasm32")]
 mod panel;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod quality;
 #[cfg(target_arch = "wasm32")]
 mod runtime;
 #[cfg(target_arch = "wasm32")]

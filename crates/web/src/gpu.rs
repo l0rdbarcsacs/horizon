@@ -1,3 +1,5 @@
+mod post;
+
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, OnceLock, Weak,
@@ -24,12 +26,15 @@ pub struct Renderer {
     failure: Arc<OnceLock<String>>,
     _events: DeviceEvents,
     software_busy: Option<Arc<AtomicBool>>,
+    software_resolve: Option<gpu::Buffer>,
     max_dimension: u32,
     uniform: gpu::Buffer,
     stars: TextureView,
     map: Transfer,
     shade: Kernel,
     accumulate: Kernel,
+    reduce: Kernel,
+    resolve: Kernel,
     targets: Option<Targets>,
     previous: Option<Params>,
     samples: usize,
@@ -52,12 +57,7 @@ struct Targets {
     rays: [TextureView; 2],
     map_group: gpu::BindGroup,
     shade_group: gpu::BindGroup,
-    history: Option<[History; 2]>,
-}
-
-struct History {
-    view: TextureView,
-    read_group: gpu::BindGroup,
+    post: post::Buffers,
 }
 
 fn fail(weak: &Weak<OnceLock<String>>, message: String) {
@@ -156,6 +156,38 @@ fn property(obj: &JsValue, key: &str) -> Option<JsValue> {
     Reflect::get(obj, &key.into()).ok()
 }
 
+// Some browsers expose only the masked renderer. Keep hardware budgets
+// unless the context itself identifies a software implementation.
+fn software_webgl(gl: &WebGl2RenderingContext) -> bool {
+    const UNMASKED_RENDERER_WEBGL: u32 = 0x9246;
+    let renderer = if gl
+        .get_extension("WEBGL_debug_renderer_info")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        UNMASKED_RENDERER_WEBGL
+    } else {
+        WebGl2RenderingContext::RENDERER
+    };
+    gl.get_parameter(renderer)
+        .ok()
+        .and_then(|value| value.as_string())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            [
+                "swiftshader",
+                "llvmpipe",
+                "softpipe",
+                "lavapipe",
+                "software rasterizer",
+                "microsoft basic render driver",
+            ]
+            .iter()
+            .any(|driver| name.contains(*driver))
+        })
+}
+
 // wgpu 26 reports DeviceType::Other on the browser backend. Check the browser's
 // public fallback flag before choosing software WebGPU over hardware WebGL2.
 async fn accelerated_webgpu() -> Option<bool> {
@@ -237,7 +269,8 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
     let usages = |format| adapter.get_texture_format_features(format).allowed_usages;
     if limits.max_color_attachments < 2
         || limits.max_color_attachment_bytes_per_sample < 16
-        || limits.max_sampled_textures_per_shader_stage < 4
+        || limits.max_sampled_textures_per_shader_stage < 5
+        || limits.max_texture_dimension_2d < catalog::WIDTH.max(catalog::HEIGHT)
         || !usages(HISTORY).contains(render)
     {
         return Err("Floating-point render targets unavailable".into());
@@ -273,6 +306,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
     let mut required_limits = gpu::Limits::downlevel_webgl2_defaults();
     required_limits.max_texture_dimension_2d = max_dimension;
     required_limits.max_color_attachments = 2;
+    required_limits.max_sampled_textures_per_shader_stage = 5;
     required_limits.max_color_attachment_bytes_per_sample =
         if fragment_format == HISTORY { 16 } else { 32 };
     if can_compute {
@@ -316,12 +350,19 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
 
     device.push_error_scope(gpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(gpu::include_wgsl!("horizon.wgsl"));
-    let uniform = device.create_buffer(&gpu::BufferDescriptor {
-        label: Some("Optics parameters"),
-        size: UNIFORM_SIZE,
-        usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let uniform_buffer = |label| {
+        device.create_buffer(&gpu::BufferDescriptor {
+            label: Some(label),
+            size: UNIFORM_SIZE,
+            usage: gpu::BufferUsages::UNIFORM | gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let uniform = uniform_buffer("Optics parameters");
+    // WebGL software needs the smaller working set too, but only WebGPU
+    // supports the completion callback used to pace software submissions.
+    let software_resolve = (software || gl.as_ref().is_some_and(software_webgl))
+        .then(|| uniform_buffer("Software display parameters"));
     let stars = device
         .create_texture_with_data(
             &queue,
@@ -340,7 +381,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
                 view_formats: &[],
             },
             TextureDataOrder::LayerMajor,
-            catalog::STARS,
+            catalog::pixels(),
         )
         .create_view(&Default::default());
     let bindings = [
@@ -349,6 +390,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
         texture_binding(2),
         texture_binding(3),
         texture_binding(4),
+        texture_binding(5),
     ];
     let compute = if can_compute {
         compute_transfer(&device).await
@@ -368,8 +410,10 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
             format: fragment_format,
         },
     };
-    let shade = Kernel::new(&device, &shader, "shade", &bindings[..4], [format]);
-    let accumulate = Kernel::new(&device, &shader, "accumulate", &bindings, [HISTORY, format]);
+    let shade = Kernel::new(&device, &shader, "shade", &bindings[..4], [HISTORY]);
+    let accumulate = Kernel::new(&device, &shader, "accumulate", &bindings[..5], [HISTORY]);
+    let reduce = Kernel::new(&device, &shader, "reduce", &bindings[..2], [HISTORY]);
+    let resolve = Kernel::new(&device, &shader, "resolve", &bindings, [format]);
     let renderer = Renderer {
         surface,
         config,
@@ -379,12 +423,15 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
         failure,
         _events: events,
         software_busy: software.then(|| Arc::new(AtomicBool::new(false))),
+        software_resolve,
         max_dimension,
         uniform,
         stars,
         map,
         shade,
         accumulate,
+        reduce,
+        resolve,
         targets: None,
         previous: None,
         samples: 0,
@@ -569,7 +616,7 @@ impl Kernel {
 
 fn target(
     device: &gpu::Device,
-    config: &gpu::SurfaceConfiguration,
+    (width, height): (u32, u32),
     format: TextureFormat,
     write_usage: TextureUsages,
 ) -> TextureView {
@@ -577,8 +624,8 @@ fn target(
         .create_texture(&gpu::TextureDescriptor {
             label: Some("Optics target"),
             size: gpu::Extent3d {
-                width: config.width,
-                height: config.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -603,18 +650,43 @@ pub(crate) fn same_geometry(a: &Params, b: &Params) -> bool {
         && a.fx.w == b.fx.w
 }
 
-// Center, quincunx, then the edge midpoints of a 3x3 subpixel grid.
-const OFFSETS: [(i8, i8); 9] = [
-    (0, 0),
-    (1, 1),
-    (-1, -1),
-    (1, -1),
-    (-1, 1),
-    (1, 0),
-    (-1, 0),
-    (0, 1),
-    (0, -1),
-];
+// Each seed contributes a quartet of quarter-turns around the center ray.
+// Every axis visits each of N strata exactly once; the 9- and 25-ray sets
+// also hit every cell of their 3x3 and 5x5 grids. Opposite pairs cancel
+// drift during refinement, even if the user moves before it completes.
+struct Pattern(&'static [(i8, i8)]);
+
+impl Pattern {
+    fn new(p: &Params) -> Self {
+        if p.fx.y < 0.5 {
+            Self(&[(2, 1)])
+        } else if p.fx.y < 1.5 {
+            Self(&[(4, 2), (3, -1)])
+        } else {
+            Self(&[(11, 3), (4, -6), (12, 8), (5, -1), (9, -7), (10, -2)])
+        }
+    }
+
+    fn count(&self) -> usize {
+        1 + 4 * self.0.len()
+    }
+
+    fn jitter(&self, sample: usize, p: &mut Params) {
+        if sample == 0 {
+            return;
+        }
+        let (x, y) = self.0[(sample - 1) / 4];
+        let (dx, dy) = match (sample - 1) % 4 {
+            0 => (x, y),
+            1 => (-x, -y),
+            2 => (-y, x),
+            _ => (y, -x),
+        };
+        let step = 1.0 / self.count() as f32;
+        p.fx.z += f32::from(dx) * step;
+        p.fx.w += f32::from(dy) * step;
+    }
+}
 
 impl Drop for Renderer {
     fn drop(&mut self) {
@@ -631,7 +703,7 @@ impl Renderer {
     }
 
     pub(super) fn software(&self) -> bool {
-        self.software_busy.is_some()
+        self.software_resolve.is_some()
     }
 
     pub(super) fn waiting(&self) -> bool {
@@ -653,10 +725,9 @@ impl Renderer {
     }
 
     pub fn needs_frame(&self) -> bool {
-        self.previous.as_ref().is_none_or(|p| {
-            let limit = if p.fx.y == 0.0 { 5 } else { OFFSETS.len() };
-            self.samples < limit
-        })
+        self.previous
+            .as_ref()
+            .is_none_or(|p| self.samples < Pattern::new(p).count())
     }
 
     fn check_device(&self) -> Result<(), String> {
@@ -687,7 +758,7 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         let pair = |format, usage| -> [TextureView; 2] {
-            std::array::from_fn(|_| target(&self.device, &self.config, format, usage))
+            std::array::from_fn(|_| target(&self.device, (width, height), format, usage))
         };
         let uniform = self.uniform.as_entire_binding();
         let (rays, map_group) = match &self.map {
@@ -721,7 +792,7 @@ impl Renderer {
             rays,
             map_group,
             shade_group,
-            history: None,
+            post: post::Buffers::default(),
         });
         self.check_device()
     }
@@ -759,12 +830,10 @@ impl Renderer {
             Err(err) => return Err(err.to_string()),
         };
         let display = frame.texture.create_view(&Default::default());
-        let targets = self.targets.as_mut().ok_or("Unconfigured optics targets")?;
+        let targets = self.targets.as_ref().ok_or("Unconfigured optics targets")?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut params = *p;
-        let (dx, dy) = OFFSETS[sample];
-        params.fx.z += f32::from(dx) / 3.0;
-        params.fx.w += f32::from(dy) / 3.0;
+        Pattern::new(p).jitter(sample, &mut params);
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
 
@@ -793,46 +862,7 @@ impl Renderer {
                 }
             }
         }
-        if still {
-            let history = targets.history.get_or_insert_with(|| {
-                std::array::from_fn(|_| {
-                    let view = target(
-                        &self.device,
-                        &self.config,
-                        HISTORY,
-                        TextureUsages::RENDER_ATTACHMENT,
-                    );
-                    let read_group = self.accumulate.bind(
-                        &self.device,
-                        [
-                            self.uniform.as_entire_binding(),
-                            BindingResource::TextureView(&rays[0]),
-                            BindingResource::TextureView(&rays[1]),
-                            BindingResource::TextureView(&self.stars),
-                            BindingResource::TextureView(&view),
-                        ],
-                    );
-                    History { view, read_group }
-                })
-            });
-            // Alpha holds the running sample count; never mix times or cameras.
-            if sample == 0 {
-                let _clear = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
-                    label: Some("Reset radiance history"),
-                    color_attachments: &[attachment(&history[0].view)],
-                    ..Default::default()
-                });
-            }
-            let read = sample % 2;
-            self.accumulate.run(
-                &mut encoder,
-                &history[read].read_group,
-                [&history[1 - read].view, &display],
-            );
-        } else {
-            self.shade
-                .run(&mut encoder, &targets.shade_group, [&display]);
-        }
+        self.render_scene(&mut encoder, targets, &display, &params, sample);
         self.queue.submit([encoder.finish()]);
         if let Some(busy) = &self.software_busy {
             busy.store(true, Ordering::Relaxed);
@@ -845,7 +875,7 @@ impl Renderer {
         }
         frame.present();
         self.previous = Some(*p);
-        self.samples = if still { sample + 1 } else { 0 };
+        self.samples = sample + 1;
         self.check_device()
     }
 }

@@ -1,5 +1,12 @@
 use crate::{notice, state::State};
-use exr::prelude::{Encoding, Image, SpecificChannels, WritableImage};
+use exr::{
+    compression::Compression,
+    meta::{
+        attribute::{ChannelDescription, LineOrder, SampleType},
+        header::Header,
+        magic_number, BlockDescription, MetaData,
+    },
+};
 use horizon_optics::{light, params, transfer, Params, Vec2, Vec3};
 use horizon_physics::{flash, horizon, isco, photon_radius, tg};
 use js_sys::{Array, Promise, Uint8Array};
@@ -7,17 +14,20 @@ use serde::Serialize;
 use std::{
     cell::Cell,
     fmt::Write as _,
-    io::{Cursor, Write as _},
+    io::{self, Write as _},
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{Blob, BlobPropertyBag, HtmlAnchorElement, HtmlCanvasElement, Url, Window};
+use web_sys::{
+    Blob, BlobPropertyBag, HtmlAnchorElement, HtmlCanvasElement, HtmlSelectElement, Url, Window,
+};
 
 const NO_WINDOW: &str = "Browser window unavailable.";
-const NO_MEMORY: &str = "Not enough memory to export. Reduce the canvas size and try again.";
+const NO_MEMORY: &str = "Not enough memory to export. Choose a smaller image or use the CLI.";
 const PNG_ERROR: &str = "Could not encode the PNG image.";
+const EXR_ERROR: &str = "Could not encode the OpenEXR image.";
 const CLIPBOARD_ERROR: &str = "Clipboard blocked. Allow clipboard access and try again.";
-const TILE: usize = 128;
+const MAX_PIXELS: u32 = 4096 * 2160;
 
 thread_local! {
     static RENDERING: Cell<bool> = const { Cell::new(false) };
@@ -45,46 +55,30 @@ pub fn perform(action: &str, s: &State, canvas: &HtmlCanvasElement) -> Result<St
             if w == 0 || h == 0 {
                 return Err("Wait for the first frame before exporting.".into());
             }
-            if w > 16_384 || h > 16_384 || w * h > 4096 * 2160 {
-                return Err(
-                    "Canvas exceeds the browser export limit. Reduce its size or use the CLI."
-                        .into(),
-                );
-            }
-            if RENDERING.replace(true) {
+            if RENDERING.get() {
                 return Err("An image is still rendering. Wait for its download.".into());
             }
-            // Freeze the complete optical frame before the next animation tick. A
-            // WebGPU swap chain cannot be read reliably after presentation.
-            let p = params(
-                &s.cam,
-                w,
-                h,
-                s.time,
-                s.exposure,
-                s.disk,
-                s.scientific,
-                s.quality,
-            );
+            // Freeze optics, output grid and sampling before the next animation tick.
+            let frame = Frame::capture(s)?;
             let linear = action == "exr";
             let format = if linear { "OpenEXR" } else { "PNG" };
+            let message = format!(
+                "Rendering {format} at {} × {} px · {} spp{}…",
+                frame.p.view.x,
+                frame.p.view.y,
+                frame.samples(),
+                if frame.limited { " · size capped" } else { "" }
+            );
+            RENDERING.set(true);
             spawn_local(async move {
-                let result = if linear {
-                    exr_bytes(&p, w, h)
-                        .await
-                        .and_then(|bytes| download("horizon.exr", "image/x-exr", &bytes))
-                } else {
-                    png_bytes(&p, w, h)
-                        .await
-                        .and_then(|bytes| download("horizon.png", "image/png", &bytes))
-                };
+                let result = frame.export(linear).await;
                 RENDERING.set(false);
                 match result {
                     Ok(()) => notice(&format!("{format} download requested.")),
                     Err(error) => notice(error),
                 }
             });
-            Ok(format!("Rendering {format} at {w} × {h} px…"))
+            Ok(message)
         }
         _ => Err("Unknown export format.".into()),
     }
@@ -230,6 +224,15 @@ fn trajectory(s: &State) -> Result<String, &'static str> {
 }
 
 fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), &'static str> {
+    let options = BlobPropertyBag::new();
+    options.set_type(mime);
+    let parts = Array::of1(&Uint8Array::from(bytes));
+    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+        .map_err(|_| "Could not create the download file.")?;
+    download_blob(name, &blob)
+}
+
+fn download_blob(name: &str, blob: &Blob) -> Result<(), &'static str> {
     let window = web_sys::window().ok_or(NO_WINDOW)?;
     let doc = window.document().ok_or(NO_WINDOW)?;
     let body = doc.body().ok_or(NO_WINDOW)?;
@@ -238,13 +241,8 @@ fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), &'static str> {
         .map_err(|_| NO_WINDOW)?
         .dyn_into::<HtmlAnchorElement>()
         .map_err(|_| NO_WINDOW)?;
-    let options = BlobPropertyBag::new();
-    options.set_type(mime);
-    let parts = Array::of1(&Uint8Array::from(bytes));
-    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &options)
-        .map_err(|_| "Could not create the download file.")?;
     let url =
-        Url::create_object_url_with_blob(&blob).map_err(|_| "Browser downloads unavailable.")?;
+        Url::create_object_url_with_blob(blob).map_err(|_| "Browser downloads unavailable.")?;
     link.set_download(name);
     link.set_href(&url);
     link.set_hidden(true);
@@ -277,101 +275,264 @@ async fn timeout(window: &Window, ms: i32) -> Result<(), &'static str> {
         .map_err(|_| "Browser scheduling failed. Retry the export.")
 }
 
-/// Scanline tiles keep both formats in identical pixel order. A timer, unlike
-/// a resolved promise, lets input and animation tasks run between slices.
-async fn render_tiles(
-    p: &Params,
-    mut consume: impl FnMut(&[Vec3]) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
-    let window = web_sys::window().ok_or(NO_WINDOW)?;
-    let clock = window.performance().ok_or("Browser timer unavailable.")?;
-    let width = p.view.x as usize;
-    let height = p.view.y as usize;
-    // Match the full-resolution CPU canvas operation order: small changes in
-    // f32 rounding near the critical curve can change the ray's fate.
-    let aspect = p.view.x / p.view.y;
-    let dx = 2.0 * p.view.x / (p.view.y * p.view.x);
-    let dy = 2.0 / p.view.y;
-    let mut tile = [Vec3::ZERO; TILE];
-    let mut last_yield = clock.now();
-    let mut last_notice = last_yield;
-    for y in 0..height {
-        let v = 1.0 - (y as f32 + p.fx.w) * dy - 0.5 * dy;
-        for x in (0..width).step_by(TILE) {
-            let size = TILE.min(width - x);
-            for (offset, pixel) in tile[..size].iter_mut().enumerate() {
-                let u = ((x + offset) as f32 + p.fx.z) * dx + (0.5 * dx - aspect);
-                let uv = Vec2::new(u, v);
-                let (hit, back) = transfer::transfer(p, uv);
-                *pixel = light::radiance(p, uv, hit, back);
-                if !pixel.is_finite() {
-                    return Err("Non-finite radiance. Adjust the camera and retry.");
-                }
-            }
-            consume(&tile[..size])?;
-            let now = clock.now();
-            if now - last_yield >= 8.0 {
-                if now - last_notice >= 1_000.0 {
-                    let percent = (y * width + x + size) * 100 / (width * height);
-                    notice(&format!("Rendering image… {percent}%"));
-                    last_notice = now;
-                }
-                timeout(&window, 0).await?;
-                last_yield = clock.now();
-            }
+struct Frame {
+    p: Params,
+    offsets: &'static [f32],
+    limited: bool,
+}
+
+impl Frame {
+    fn capture(s: &State) -> Result<Self, &'static str> {
+        let window = web_sys::window().ok_or(NO_WINDOW)?;
+        let doc = window.document().ok_or(NO_WINDOW)?;
+        let select = |id: &str| {
+            doc.get_element_by_id(id)?
+                .dyn_into::<HtmlSelectElement>()
+                .ok()
+                .map(|el| el.value())
+        };
+        let stage = doc.get_element_by_id("stage").ok_or(NO_WINDOW)?;
+        let (width, height) = (stage.client_width(), stage.client_height());
+        if width <= 0 || height <= 0 {
+            return Err("Wait for the simulation to be visible before exporting.");
         }
+
+        // The stage, not the adaptive backing texture, defines the field of view.
+        // Work in long/short edges so the same pixel budget applies in portrait.
+        let long = f64::from(width.max(height));
+        let ratio = f64::from(width.min(height)) / long;
+        let requested = match select("export-size").as_deref() {
+            Some("hd") => 1920.0,
+            Some("4k") => 3840.0,
+            _ => (long * window.device_pixel_ratio()).round().max(1.0),
+        };
+        let limit = (f64::from(MAX_PIXELS) / ratio).sqrt().floor().min(16_384.0);
+        let long = requested.min(limit) as u32;
+        // Rounding the short side up must not exceed the allocation cap.
+        let short = ((f64::from(long) * ratio).round() as u32).clamp(1, MAX_PIXELS / long);
+        let (w, h) = if width >= height {
+            (long, short)
+        } else {
+            (short, long)
+        };
+        let offsets: &'static [f32] = match select("export-samples").as_deref() {
+            Some("4") => &[-0.25, 0.25],
+            Some("9") => &[-1.0 / 3.0, 0.0, 1.0 / 3.0],
+            _ => &[0.0],
+        };
+        Ok(Self {
+            p: params(
+                &s.cam,
+                w,
+                h,
+                s.time,
+                s.exposure,
+                s.disk,
+                s.scientific,
+                s.quality,
+            ),
+            offsets,
+            limited: requested > limit,
+        })
     }
-    Ok(())
-}
 
-async fn png_bytes(p: &Params, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|_| PNG_ERROR)?;
-    let mut stream = writer.stream_writer().map_err(|_| PNG_ERROR)?;
-    let mut rgb = [[0_u8; 3]; TILE];
-    render_tiles(p, |tile| {
-        for (out, &hdr) in rgb.iter_mut().zip(tile) {
-            *out = light::tonemap(p, hdr)
-                .to_array()
-                .map(|v| (v * 255.0 + 0.5) as u8);
+    fn samples(&self) -> usize {
+        self.offsets.len() * self.offsets.len()
+    }
+
+    async fn export(&self, linear: bool) -> Result<(), &'static str> {
+        let mut out = ImageWriter::new()?;
+        let (name, mime) = if linear {
+            self.exr(&mut out).await?;
+            ("horizon.exr", "image/x-exr")
+        } else {
+            self.png(&mut out).await?;
+            ("horizon.png", "image/png")
+        };
+        out.flush().map_err(|_| NO_MEMORY)?;
+        let options = BlobPropertyBag::new();
+        options.set_type(mime);
+        let blob = Blob::new_with_blob_sequence_and_options(&out.parts, &options)
+            .map_err(|_| NO_MEMORY)?;
+        download_blob(name, &blob)
+    }
+
+    async fn render_rows(
+        &self,
+        mut consume: impl FnMut(usize, &[Vec3]) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let window = web_sys::window().ok_or(NO_WINDOW)?;
+        let clock = window.performance().ok_or("Browser timer unavailable.")?;
+        let p = &self.p;
+        let (width, height) = (p.view.x as usize, p.view.y as usize);
+        // Keep the CPU canvas operation order at 1 spp. Rounding near the
+        // critical curve can change the fate of a ray.
+        let aspect = p.view.x / p.view.y;
+        let dx = 2.0 * p.view.x / (p.view.y * p.view.x);
+        let dy = 2.0 / p.view.y;
+        let samples = self.samples();
+        let batch = 32 / samples;
+        let mut row = Vec::new();
+        row.try_reserve_exact(width).map_err(|_| NO_MEMORY)?;
+        let mut last_yield = clock.now();
+        let mut last_notice = last_yield;
+        for y in 0..height {
+            row.clear();
+            for start in (0..width).step_by(batch) {
+                let end = (start + batch).min(width);
+                for x in start..end {
+                    // One ray at the center of each equal-area stratum. Only
+                    // the ray moves: the material footprint uses output pixels.
+                    let mut sum = Vec3::ZERO;
+                    for &jy in self.offsets {
+                        let v = 1.0 - (y as f32 + jy) * dy - 0.5 * dy;
+                        for &jx in self.offsets {
+                            let u = (x as f32 + jx) * dx + (0.5 * dx - aspect);
+                            let uv = Vec2::new(u, v);
+                            let (hit, back) = transfer::transfer(p, uv);
+                            sum += light::radiance(p, uv, hit, back);
+                        }
+                    }
+                    if !sum.is_finite() {
+                        return Err("Non-finite radiance. Adjust the camera and retry.");
+                    }
+                    row.push(sum / samples as f32);
+                }
+                if end == width {
+                    consume(y, &row)?;
+                }
+                // Check time by rays, not pixels: 9 spp must stay interactive too.
+                let now = clock.now();
+                if now - last_yield >= 6.0 {
+                    if now - last_notice >= 1_000.0 {
+                        let percent = (y * width + end) * 100 / (width * height);
+                        notice(&format!(
+                            "Rendering {width} × {height} · {samples} spp · {percent}%"
+                        ));
+                        last_notice = now;
+                    }
+                    timeout(&window, 0).await?;
+                    last_yield = clock.now();
+                }
+            }
         }
-        stream
-            .write_all(bytemuck::cast_slice(&rgb[..tile.len()]))
-            .map_err(|_| PNG_ERROR)
-    })
-    .await?;
-    stream.finish().map_err(|_| PNG_ERROR)?;
-    writer.finish().map_err(|_| PNG_ERROR)?;
-    Ok(bytes)
+        Ok(())
+    }
+
+    async fn png(&self, out: &mut ImageWriter) -> Result<(), &'static str> {
+        let p = &self.p;
+        let mut encoder = png::Encoder::new(out, p.view.x as u32, p.view.y as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|_| PNG_ERROR)?;
+        let mut stream = writer.stream_writer().map_err(|_| PNG_ERROR)?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(p.view.x as usize)
+            .map_err(|_| NO_MEMORY)?;
+        self.render_rows(|_, row| {
+            rgb.clear();
+            rgb.extend(row.iter().map(|&hdr| {
+                light::tonemap(p, hdr)
+                    .to_array()
+                    .map(|v| (v * 255.0 + 0.5) as u8)
+            }));
+            stream
+                .write_all(bytemuck::cast_slice(&rgb))
+                .map_err(|_| PNG_ERROR)
+        })
+        .await?;
+        stream.finish().map_err(|_| PNG_ERROR)?;
+        writer.finish().map_err(|_| PNG_ERROR)
+    }
+
+    async fn exr(&self, out: &mut ImageWriter) -> Result<(), &'static str> {
+        let (w, h) = (self.p.view.x as usize, self.p.view.y as usize);
+        // Uncompressed EXR has one fixed-size chunk per row. Precompute the
+        // offsets so neither seeking nor a second full-frame encoding pass is needed.
+        let channels = ["B", "G", "R"]
+            .into_iter()
+            .map(|name| ChannelDescription::named(name, SampleType::F32))
+            .collect();
+        let header = Header::new("Horizon".into(), (w, h), channels).with_encoding(
+            Compression::Uncompressed,
+            BlockDescription::ScanLines,
+            LineOrder::Increasing,
+        );
+        let requirements =
+            MetaData::validate(std::slice::from_ref(&header), true).map_err(|_| EXR_ERROR)?;
+        let mut prefix = Vec::new();
+        magic_number::write(&mut prefix).map_err(|_| EXR_ERROR)?;
+        requirements.write(&mut prefix).map_err(|_| EXR_ERROR)?;
+        header.write(&mut prefix).map_err(|_| EXR_ERROR)?;
+        let first = prefix.len() + 8 * h;
+        let row_bytes = 12 * w;
+        out.write_all(&prefix).map_err(|_| EXR_ERROR)?;
+        for y in 0..h {
+            let offset = first + y * (8 + row_bytes);
+            out.write_all(&(offset as u64).to_le_bytes())
+                .map_err(|_| EXR_ERROR)?;
+        }
+
+        // Planar channels in header order, before exposure or display mapping.
+        let mut scanline = Vec::new();
+        scanline
+            .try_reserve_exact(8 + row_bytes)
+            .map_err(|_| NO_MEMORY)?;
+        self.render_rows(|y, row| {
+            scanline.clear();
+            scanline.extend_from_slice(&(y as i32).to_le_bytes());
+            scanline.extend_from_slice(&(row_bytes as i32).to_le_bytes());
+            for channel in [2, 1, 0] {
+                for rgb in row {
+                    scanline.extend_from_slice(&rgb[channel].to_le_bytes());
+                }
+            }
+            out.write_all(&scanline).map_err(|_| EXR_ERROR)
+        })
+        .await
+    }
 }
 
-async fn exr_bytes(p: &Params, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
-    let (w, h) = (width as usize, height as usize);
-    let mut pixels = Vec::new();
-    pixels.try_reserve_exact(w * h).map_err(|_| NO_MEMORY)?;
-    render_tiles(p, |tile| {
-        pixels.extend(tile.iter().map(|rgb| (rgb.x, rgb.y, rgb.z)));
+// Materialize immutable Blob parts during the cooperative render instead of
+// copying a 100 MB float image across the Wasm boundary at download time.
+struct ImageWriter {
+    buffer: Vec<u8>,
+    parts: Array,
+}
+
+impl ImageWriter {
+    fn new() -> Result<Self, &'static str> {
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(256 * 1024)
+            .map_err(|_| NO_MEMORY)?;
+        Ok(Self {
+            buffer,
+            parts: Array::new(),
+        })
+    }
+}
+
+impl io::Write for ImageWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let size = bytes.len().min(self.buffer.capacity() - self.buffer.len());
+        self.buffer.extend_from_slice(&bytes[..size]);
+        if self.buffer.len() == self.buffer.capacity() {
+            self.flush()?;
+        }
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            let bytes = Uint8Array::from(self.buffer.as_slice());
+            let part = Blob::new_with_u8_array_sequence(&Array::of1(&bytes))
+                .map_err(|_| io::Error::other(NO_MEMORY))?;
+            self.parts.push(&part);
+            self.buffer.clear();
+        }
         Ok(())
-    })
-    .await?;
-    let channels =
-        SpecificChannels::rgb(|pos: exr::math::Vec2<usize>| pixels[pos.y() * w + pos.x()]);
-    // Float RGB before exposure, display mapping, or quantization. Avoid
-    // synchronous compression and worker threads on the browser main thread.
-    let image = Image::from_encoded_channels((w, h), Encoding::UNCOMPRESSED, channels);
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(12 * w * h + 16 * h + 1024)
-        .map_err(|_| NO_MEMORY)?;
-    image
-        .write()
-        .non_parallel()
-        .to_buffered(Cursor::new(&mut bytes))
-        .map_err(|_| "Could not encode the OpenEXR image.")?;
-    Ok(bytes)
+    }
 }

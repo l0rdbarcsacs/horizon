@@ -2,18 +2,19 @@ use std::cell::Cell;
 
 use horizon_optics::{
     light::{radiance, tonemap},
-    params,
+    params, sample,
     transfer::transfer,
     Params, Vec2, Vec4,
 };
 use wasm_bindgen::{Clamped, JsCast};
 use web_sys::{
-    CanvasRenderingContext2d, Document, Element, HtmlCanvasElement, ImageData, Performance,
-    UrlSearchParams, Window,
+    CanvasRenderingContext2d, Element, HtmlCanvasElement, ImageData, Performance, UrlSearchParams,
+    Window,
 };
 
 use crate::{
     gpu::{self, same_geometry},
+    quality::{Device, Scaler, Viewport},
     state::State,
 };
 
@@ -41,6 +42,7 @@ pub struct Runtime {
     stage: Element,
     canvas: HtmlCanvasElement,
     backend: Backend,
+    previous: Option<Params>,
     scaler: Scaler,
     pending: bool,
 }
@@ -82,7 +84,7 @@ pub async fn new() -> Runtime {
             .expect("replace #sky");
         canvas = fresh;
         if engine == Engine::Cpu {
-            break match Cpu::new(&document, &canvas, window.performance()) {
+            break match Cpu::new(&canvas, window.performance()) {
                 Ok(cpu) => Backend::Cpu(Box::new(cpu)),
                 Err(reason) => {
                     web_sys::console::error_1(&reason.into());
@@ -103,12 +105,18 @@ pub async fn new() -> Runtime {
             }
         }
     };
+    let device = match &backend {
+        Backend::Gpu(renderer, _) if renderer.software() => Device::Software,
+        _ if window.navigator().max_touch_points() > 0 => Device::Touch,
+        _ => Device::Desktop,
+    };
     Runtime {
         window,
         stage,
         canvas,
         backend,
-        scaler: Scaler::default(),
+        previous: None,
+        scaler: Scaler::new(device),
         pending: true,
     }
 }
@@ -147,7 +155,15 @@ impl Runtime {
             s.scientific,
             s.quality,
         );
-        let dpr = self.window.device_pixel_ratio();
+        let view = Viewport {
+            width: width as u32,
+            height: height as u32,
+            dpr: self.window.device_pixel_ratio(),
+            max_dimension: match &self.backend {
+                Backend::Gpu(renderer, _) => renderer.max_dimension(),
+                _ => 2560,
+            },
+        };
         let quality = s.quality.min(2) as usize;
         match &mut self.backend {
             Backend::Gpu(renderer, engine) => {
@@ -161,45 +177,16 @@ impl Runtime {
                     self.pending = true;
                     return Ok(());
                 }
-                let first = self.scaler.previous.is_none();
-                let moving = self.scaler.observe(&p, now_ms, s.playing);
-                let refine = !moving && !s.playing;
-                // Reserve the 4K working set for settled, high-quality desktop
-                // views. Keep touch devices and software adapters at preview caps.
-                let desktop_4k = refine
-                    && quality == 2
-                    && !renderer.software()
-                    && self.window.navigator().max_touch_points() == 0;
-                let budget = if renderer.software() {
-                    // Prove the real optics path with a small visible frame
-                    // before asking a fallback adapter for a larger image.
-                    if first {
-                        8_000.
-                    } else if moving {
-                        24_000.
-                    } else if refine {
-                        [50_000., 90_000., 150_000.][quality]
-                    } else {
-                        [36_000., 64_000., 100_000.][quality]
-                    }
-                } else if moving {
-                    [260_000., 480_000., 800_000.][quality]
-                } else if desktop_4k {
-                    3840.0 * 2160.0
-                } else if refine {
-                    [1_000_000., 2_200_000., 3_600_000.][quality]
-                } else {
-                    [600_000., 1_500_000., 2_600_000.][quality]
-                };
-                let density = if refine { dpr.max(1.25) } else { dpr };
-                let scale = if refine { 1.0 } else { self.scaler.scale() };
-                let max_dimension = if desktop_4k {
-                    renderer.max_dimension()
-                } else {
-                    renderer.max_dimension().min(2048)
-                };
-                fit(&mut p, density, budget, scale, max_dimension);
-                resize(&self.canvas, p.view.x as u32, p.view.y as u32);
+                // Compare the optical inputs on the CSS grid, before adaptive
+                // sizing. A resolution change must not look like camera motion.
+                let changed = self
+                    .previous
+                    .replace(p)
+                    .is_some_and(|old| !same_geometry(&old, &p));
+                let (w, h) = self.scaler.size(view, quality, now_ms, changed, s.playing);
+                p.view.x = w as f32;
+                p.view.y = h as f32;
+                resize(&self.canvas, w, h);
                 if let Err(reason) = renderer.draw(&p) {
                     FIRST_AVAILABLE.set(match engine {
                         Engine::WebGpu => Engine::WebGl,
@@ -207,13 +194,18 @@ impl Runtime {
                     });
                     return Err(reason);
                 }
-                self.pending = moving || renderer.waiting() || renderer.needs_frame();
+                self.pending =
+                    self.scaler.refining() || renderer.waiting() || renderer.needs_frame();
             }
             Backend::Cpu(cpu) => {
-                // Keep the same optical grid when stopping or scrubbing time.
-                let budget = [100_000., 250_000., 500_000.][quality];
-                fit(&mut p, dpr, budget, 1.0, 2048);
-                self.pending = cpu.draw(&self.canvas, p)?;
+                // Keep the playback map available for scrubbing and resume.
+                let (w, h) = view.cpu_size(quality);
+                p.view.x = w as f32;
+                p.view.y = h as f32;
+                let still = (!s.playing)
+                    .then(|| view.cpu_still_size(quality))
+                    .filter(|&size| size != (w, h));
+                self.pending = cpu.draw(&self.canvas, p, still)?;
             }
             Backend::Unavailable => self.pending = false,
         }
@@ -230,86 +222,24 @@ fn resize(canvas: &HtmlCanvasElement, width: u32, height: u32) {
     }
 }
 
-fn fit(p: &mut Params, dpr: f64, budget: f64, scale: f64, max_dimension: u32) {
-    let (w, h) = (f64::from(p.view.x), f64::from(p.view.y));
-    let factor = dpr
-        .min((budget / (w * h)).sqrt())
-        .min(f64::from(max_dimension) / w.max(h))
-        * scale;
-    p.view.x = (w * factor).round().max(1.0) as f32;
-    p.view.y = (h * factor).round().max(1.0) as f32;
-}
-
-#[derive(Default)]
-struct Scaler {
-    previous: Option<Params>,
-    settle_at: f64,
-    last_ms: f64,
-    elapsed: f64,
-    samples: u32,
-    level: usize,
-}
-
-impl Scaler {
-    fn scale(&self) -> f64 {
-        [1.0, 0.82, 0.67, 0.54, 0.44][self.level]
-    }
-
-    fn observe(&mut self, p: &Params, now: f64, playing: bool) -> bool {
-        let was_moving = self.last_ms < self.settle_at;
-        let previous = self.previous.replace(*p);
-        if previous
-            .as_ref()
-            .is_some_and(|last| !same_geometry(last, p))
-        {
-            self.settle_at = now + 240.0;
-        }
-        let moving = now < self.settle_at;
-        let dt = now - self.last_ms;
-        self.last_ms = now;
-        // Ignore idle tabs and don't compare cached shading with camera motion.
-        // Lower resolution faster than we raise it, with a wide neutral band.
-        if previous.is_none()
-            || (!playing && !moving)
-            || moving != was_moving
-            || !(0.0..=2_000.0).contains(&dt)
-        {
-            self.elapsed = 0.0;
-            self.samples = 0;
-        } else {
-            self.elapsed += dt;
-            self.samples += 1;
-            if self.elapsed >= 700.0 && self.elapsed > 30.0 * f64::from(self.samples) {
-                self.level = (self.level + 1).min(4);
-                self.elapsed = 0.0;
-                self.samples = 0;
-            } else if self.elapsed >= 2_500.0 {
-                if self.elapsed < 19.0 * f64::from(self.samples) {
-                    self.level = self.level.saturating_sub(1);
-                }
-                self.elapsed = 0.0;
-                self.samples = 0;
-            }
-        }
-        moving
-    }
-}
-
-const PREVIEW: usize = 27;
+// Bound first-paint work in rays rather than making small displays start
+// with only a handful of samples across the entire shadow.
+const PREVIEW_RAYS: f32 = 3_072.0;
 const SLICE_MS: f64 = 7.0;
 
 struct Cpu {
     context: CanvasRenderingContext2d,
-    preview: HtmlCanvasElement,
-    preview_context: CanvasRenderingContext2d,
     clock: Performance,
     frozen: Option<Params>,
+    first_stride: usize,
     stride: usize,
     cursor: usize,
     building: bool,
     disk_only: bool,
     map: Vec<(Vec4, Vec4)>,
     rgba: Vec<u8>,
+    still: Option<Params>,
+    still_rgba: Vec<u8>,
 }
 
 fn context(canvas: &HtmlCanvasElement) -> Result<CanvasRenderingContext2d, String> {
@@ -322,41 +252,90 @@ fn context(canvas: &HtmlCanvasElement) -> Result<CanvasRenderingContext2d, Strin
 }
 
 impl Cpu {
-    fn new(
-        document: &Document,
-        canvas: &HtmlCanvasElement,
-        clock: Option<Performance>,
-    ) -> Result<Self, String> {
-        let preview: HtmlCanvasElement = document
-            .create_element("canvas")
-            .map_err(|_| "Cannot allocate preview canvas")?
-            .unchecked_into();
+    fn new(canvas: &HtmlCanvasElement, clock: Option<Performance>) -> Result<Self, String> {
         Ok(Self {
             context: context(canvas)?,
-            preview_context: context(&preview)?,
-            preview,
             clock: clock.ok_or("Missing performance clock")?,
             frozen: None,
-            stride: PREVIEW,
+            first_stride: 1,
+            stride: 1,
             cursor: 0,
             building: true,
             disk_only: false,
             map: Vec::new(),
             rgba: Vec::new(),
+            still: None,
+            still_rgba: Vec::new(),
         })
     }
 
-    fn draw(&mut self, canvas: &HtmlCanvasElement, p: Params) -> Result<bool, String> {
+    fn draw(
+        &mut self,
+        canvas: &HtmlCanvasElement,
+        mut p: Params,
+        still: Option<(u32, u32)>,
+    ) -> Result<bool, String> {
         let deadline = self.clock.now() + SLICE_MS;
+        let pending = self.draw_map(canvas, p, deadline)?;
+        let Some((w, h)) = still.filter(|_| !pending) else {
+            self.still = None;
+            return Ok(pending);
+        };
+
+        // Only trace the extra still rays once the playback image is current.
+        // Store color alone, not another 32 bytes of transfer data per ray.
+        p.view.x = w as f32;
+        p.view.y = h as f32;
+        let (cols, rows) = (w as usize, h as usize);
+        let count = cols * rows;
+        if self
+            .still
+            .as_ref()
+            .is_none_or(|old| !same_geometry(old, &p) || !same_light(old, &p))
+        {
+            self.still = Some(p);
+            self.still_rgba.clear();
+            self.still_rgba.reserve(count * 4);
+        }
+        let mut cursor = self.still_rgba.len() / 4;
+        if cursor == count {
+            return Ok(false);
+        }
+        let uv = image_plane(&p, cols, rows);
+        while cursor < count {
+            if self.clock.now() >= deadline {
+                return Ok(true);
+            }
+            let end = (cursor + 16).min(count);
+            for i in cursor..end {
+                let rgb = sample(&p, uv(i)) * 255.0;
+                self.still_rgba.extend_from_slice(&pixel(rgb));
+            }
+            cursor = end;
+        }
+        resize(canvas, w, h);
+        upload(&self.context, &self.still_rgba, cols)?;
+        Ok(false)
+    }
+
+    fn draw_map(
+        &mut self,
+        canvas: &HtmlCanvasElement,
+        p: Params,
+        deadline: f64,
+    ) -> Result<bool, String> {
         let changed = self
             .frozen
             .as_ref()
             .is_none_or(|old| !same_geometry(old, &p));
         // Finish the small preview even while dragging. Otherwise a stream of
         // camera events on slower devices can starve the display completely.
-        if changed && (self.cursor == 0 || self.stride != PREVIEW) {
-            resize(canvas, p.view.x as u32, p.view.y as u32);
-            self.stride = PREVIEW;
+        let preview_in_flight =
+            self.building && self.stride == self.first_stride && self.cursor != 0;
+        if changed && !preview_in_flight {
+            self.first_stride =
+                ((p.view.x * p.view.y / PREVIEW_RAYS).sqrt().round() as usize).max(1);
+            self.stride = self.first_stride;
             self.cursor = 0;
             self.building = true;
             self.disk_only = false;
@@ -382,17 +361,19 @@ impl Cpu {
         let rows = h.div_ceil(self.stride);
         let count = cols * rows;
         let full = self.stride == 1;
-        let first_row = self.cursor / cols;
+        // Light filtering uses the angular footprint of this pass, not that
+        // of the final grid. Keep the full field of view at every refinement.
+        let mut optics = frame;
+        optics.view.x = cols as f32;
+        optics.view.y = rows as f32;
         if self.cursor == 0 && self.building {
             self.rgba.reserve(count * 4);
             if full {
                 self.map.reserve(count);
             }
         }
-        let dx = 2.0 * frame.view.x / (frame.view.y * cols as f32);
-        let dy = 2.0 / rows as f32;
-        let aspect = frame.view.x / frame.view.y;
-        let chunk = if self.building { 16 } else { 128 };
+        let position = image_plane(&frame, cols, rows);
+        let chunk = if self.building { 16 } else { 64 };
         loop {
             let end = (self.cursor + chunk).min(count);
             for i in self.cursor..end {
@@ -401,12 +382,9 @@ impl Cpu {
                 if self.disk_only && self.map[i].0.x == 0.0 && self.map[i].1.w <= 0.0 {
                     continue;
                 }
-                let uv = Vec2::new(
-                    (i % cols) as f32 * dx + (0.5 * dx - aspect),
-                    1.0 - (i / cols) as f32 * dy - 0.5 * dy,
-                );
+                let uv = position(i);
                 let (hit, back) = if self.building {
-                    let sample = transfer(&frame, uv);
+                    let sample = transfer(&optics, uv);
                     if full {
                         self.map.push(sample);
                     }
@@ -414,13 +392,8 @@ impl Cpu {
                 } else {
                     self.map[i]
                 };
-                let rgb = tonemap(&frame, radiance(&frame, uv, hit, back)) * 255.0;
-                let pixel = [
-                    (rgb.x + 0.5) as u8,
-                    (rgb.y + 0.5) as u8,
-                    (rgb.z + 0.5) as u8,
-                    255,
-                ];
+                let rgb = tonemap(&optics, radiance(&optics, uv, hit, back)) * 255.0;
+                let pixel = pixel(rgb);
                 if self.building {
                     self.rgba.extend_from_slice(&pixel);
                 } else {
@@ -433,43 +406,45 @@ impl Cpu {
             }
         }
 
-        // Stream only newly finished rows of the expensive full map. During
-        // playback publish complete relights atomically to avoid temporal seams.
-        if full && self.building {
-            let last_row = self.cursor / cols;
-            if first_row < last_row {
-                upload(
-                    &self.context,
-                    &self.rgba[4 * cols * first_row..4 * cols * last_row],
-                    cols,
-                    first_row,
-                )?;
-            }
-        }
+        // Present whole lighting epochs, including the transition from a
+        // preview to the final map. A resize must not erase the last good
+        // view while the next frame is still in flight.
         if self.cursor < count {
             return Ok(true);
         }
-        if !full {
-            resize(&self.preview, cols as u32, rows as u32);
-            upload(&self.preview_context, &self.rgba, cols, 0)?;
-            self.context
-                .draw_image_with_html_canvas_element_and_dw_and_dh(
-                    &self.preview,
-                    0.0,
-                    0.0,
-                    w as f64,
-                    h as f64,
-                )
-                .map_err(|_| "Could not display CPU preview")?;
-            self.stride /= 3;
-        } else if self.building {
+        // Report the actual source grid to the HUD and benchmark; don't
+        // stretch a coarse pass into a full-sized intermediate canvas.
+        resize(canvas, cols as u32, rows as u32);
+        upload(&self.context, &self.rgba, cols)?;
+        if full {
             self.building = false;
         } else {
-            upload(&self.context, &self.rgba, cols, 0)?;
+            self.stride = self.stride.div_ceil(2);
         }
         self.cursor = 0;
-        Ok(self.building || !same_light(&frame, &p))
+        Ok(self.building || (changed && preview_in_flight) || !same_light(&frame, &p))
     }
+}
+
+fn image_plane(frame: &Params, cols: usize, rows: usize) -> impl Fn(usize) -> Vec2 {
+    let dx = 2.0 * frame.view.x / (frame.view.y * cols as f32);
+    let dy = 2.0 / rows as f32;
+    let aspect = frame.view.x / frame.view.y;
+    move |i| {
+        Vec2::new(
+            (i % cols) as f32 * dx + (0.5 * dx - aspect),
+            1.0 - (i / cols) as f32 * dy - 0.5 * dy,
+        )
+    }
+}
+
+fn pixel(rgb: horizon_optics::Vec3) -> [u8; 4] {
+    [
+        (rgb.x + 0.5) as u8,
+        (rgb.y + 0.5) as u8,
+        (rgb.z + 0.5) as u8,
+        255,
+    ]
 }
 
 fn same_display(a: &Params, b: &Params) -> bool {
@@ -480,14 +455,9 @@ fn same_light(a: &Params, b: &Params) -> bool {
     same_display(a, b) && (a.disk.w == 0.0 || a.view.w == b.view.w)
 }
 
-fn upload(
-    ctx: &CanvasRenderingContext2d,
-    bytes: &[u8],
-    width: usize,
-    y: usize,
-) -> Result<(), String> {
+fn upload(ctx: &CanvasRenderingContext2d, bytes: &[u8], width: usize) -> Result<(), String> {
     let pixels = ImageData::new_with_u8_clamped_array(Clamped(bytes), width as u32)
-        .map_err(|_| "Could not create CPU image tile")?;
-    ctx.put_image_data(&pixels, 0.0, y as f64)
-        .map_err(|_| "Could not present CPU image tile".to_owned())
+        .map_err(|_| "Could not create CPU image")?;
+    ctx.put_image_data(&pixels, 0.0, 0.0)
+        .map_err(|_| "Could not present CPU image".to_owned())
 }

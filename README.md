@@ -9,15 +9,28 @@ Explore a rotating black hole from a moving observer’s frame. Trace the light 
 ## Explore a scene
 
 - **Flight:** Drag to orbit, scroll or pinch to zoom. Use `W`/`S` to approach or recede, `A`/`D` to orbit, arrow keys to look around and `+`/`−` to zoom. On small screens, open **Controls** to adjust the camera.
+- **Views:** Choose **First light**, **Polar orbit**, **Frame dragging** or **Edge on** to start in Flight with a preset camera. Each preset resets the clock and keeps your quality setting.
+- **Focus:** Press `F` or use the button in the view to hide the controls and readouts. Press `Esc` or `F` to bring them back.
 - **Lab:** Click or tap the image to pause and trace a ray. Press `Enter` with the view focused to inspect the center. Compare the path, disk crossings and final fate.
 - **Experiments:** Select HZ-001 through HZ-015. Press `Space` to pause or resume, scrub the timeline and compare the clocks.
-- **Share** copies a link to the view. **Export** saves a display PNG, linear HDR OpenEXR, simulation state as JSON or the inspected ray’s samples as CSV.
+- **Share** copies a link to the view. **Export** saves a display PNG, scene-linear HDR OpenEXR, simulation state as JSON or the inspected ray’s samples as CSV.
+
+### Export a still image
+
+The browser takes a snapshot of the scene settings when you start a PNG or OpenEXR export and renders a new image. It keeps the viewing area’s aspect ratio, including in portrait orientation.
+
+- **Display** uses the stage’s CSS width and height multiplied by the browser’s device pixel ratio, not the live canvas resolution, which may be reduced during motion.
+- **HD** targets **1,920 px** on the longer edge and **4K** targets **3,840 px**. All three sizes are limited to **4,096 × 2,160 pixels in total** and **16,384 px per edge**. A square 4K export, for example, will have a shorter edge than requested.
+
+Choose **1**, **4** or **9** samples per pixel. The browser traces these rays on the CPU and averages them in linear light. More samples can smooth narrow arcs but take longer to render. PNG applies exposure and the selected display transform. OpenEXR stores scene-linear RGB before exposure or tone mapping. Neither format copies the GPU’s live antialiasing or bloom.
 
 ## Rendering on your device
 
 The status readout shows the active backend and canvas size. On capable WebGPU devices, a Rust-GPU compute shader traces the ray map in 8 × 8 workgroups. WebGL 2 and devices without the required compute support run the same ray calculation in a fragment shader. If initialization fails or a device is lost, the browser tries the next backend: WebGPU → WebGL 2 → WASM CPU. The CPU renders a coarse preview and refines it in slices. **Canvas unavailable** means no rendering path could start.
 
-GPU quality controls the work per frame. **Fast** uses the smallest pixel budget for navigation, **Balanced** spends more on detail, and **High** allows the largest map. Resolution adapts during motion; pause to let the view refine.
+**Fast** uses the smallest live pixel budget, **Balanced** allows more detail, and **High** traces the largest ray map when the device permits. For a still view, select **High**, press `Space` to pause and leave the camera steady. The GPU progressively combines subpixel samples to smooth disk edges and narrow arcs. Moving the camera or resuming playback restarts refinement. Touch devices and software renderers use smaller pixel budgets.
+
+During live playback in the **Cinematic** GPU view, **Balanced** and **High** trace extra subpixel rays only near sharp transitions, such as where neighboring rays switch from capture to escape. The renderer averages the light before tone mapping and smooths edges in the tone-mapped image. Capable GPUs also add optical bloom around bright features. **Scientific** skips these cinematic effects. The WASM CPU preview does not run the GPU postprocessing passes.
 
 **Benchmark** reports browser frame intervals and CPU time spent in the draw call, not GPU execution time. CPU updates may cover only part of an image. Export JSON to compare timings, backends and actual resolutions across runs.
 
@@ -67,7 +80,9 @@ The [Rust ray tracer](crates/physics/src/ray.rs) follows null geodesics backward
 
 The disk uses prescribed circular motion and [modeled emission](crates/optics/src/light.rs), not a GRMHD simulation. **Scientific** uses the dimensionless Novikov–Thorne radial flux (Page–Thorne solution with zero torque at the ISCO), multiplied by `g⁴` for bolometric brightness, where `g` is observed frequency divided by emitted frequency. **Cinematic** uses stylized temperature and turbulence. Neither profile is calibrated to a real source.
 
-The sky is a projected star catalog, not a reconstruction of a particular black hole’s surroundings. For background, see [Gralla, Holz & Wald on shadows and photon rings](https://arxiv.org/abs/1906.00873).
+In **Cinematic**, the cold outer disk fades to let the sky show through, but only along rays that escape. This is part of the scene, not a screen effect. In **Scientific**, an opaque disk still blocks the sky at the first crossing, even where the disk emits little light.
+
+The sky combines projected catalog stars with a procedural background in **Cinematic**. It is not a reconstruction of a particular black hole’s surroundings. For background, see [Gralla, Holz & Wald on shadows and photon rings](https://arxiv.org/abs/1906.00873).
 
 ## Tests and browser smoke check
 
@@ -92,18 +107,33 @@ The check exercises asset loading, playback, ray inspection, mode navigation, ex
 
 ## Optional: regenerate bundled assets
 
-**GPU shaders.** Edit the [Rust shader](gpu/shader/src/lib.rs) and shared [optics](crates/optics/src), not the generated WGSL. The isolated [compiler](gpu/compiler/src/main.rs) uses Rust-GPU and Naga to generate and validate `horizon.wgsl` (render passes) and `transfer.wgsl` (compute) in `crates/web/src/`. Install [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) on `PATH` (`sudo apt install spirv-tools` on Ubuntu or `sudo pacman -S spirv-tools` on Arch), then run:
+**GPU shaders.** Edit the [Rust shader](gpu/shader/src/lib.rs) and shared [optics](crates/optics/src), not the generated WGSL. The isolated [compiler](gpu/compiler/src/main.rs) uses Rust-GPU and Naga to generate and validate `horizon.wgsl` (rendering, accumulation and display passes) and `transfer.wgsl` (compute) in `crates/web/src/`. Install [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) on `PATH` (`sudo apt install spirv-tools` on Ubuntu or `sudo pacman -S spirv-tools` on Arch), then run:
 
 ```sh
 rustup toolchain install nightly-2026-08-15 --profile minimal --component rust-src,rustc-dev,llvm-tools
 cargo +nightly-2026-08-15 run --locked --manifest-path gpu/compiler/Cargo.toml
 ```
 
-**Star atlas.** The [sky baker](tools/sky/src/main.rs) projects [HYG v4.1](https://github.com/astronexus/HYG-Database/tree/main/hyg) J2000 positions, apparent magnitudes and color indices into a 1280 × 640 HDR atlas, excluding the Sun. The catalog and adapted atlas are [CC BY-SA 4.0](static/catalog-LICENSE.txt).
+**Star atlas.** The [sky baker](tools/sky/src/main.rs) projects [HYG v4.1](https://github.com/astronexus/HYG-Database/tree/main/hyg) J2000 positions, apparent magnitudes and color indices into a 2048 × 1024 HDR atlas, excluding the Sun. It stores the atlas as a compressed sparse pack in `stars.bin`. The catalog and adapted atlas are [CC BY-SA 4.0](static/catalog-LICENSE.txt).
 
 ```sh
 curl -fL https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv -o hygdata_v41.csv
 cargo run --locked --release --manifest-path tools/sky/Cargo.toml -- hygdata_v41.csv crates/optics/src/stars.bin
+```
+
+**Camera previews.** Render each **Views** preset with the Rust CLI and convert its PNG to WebP with `cwebp`. The default camera is **First light**.
+
+```sh
+render_view() {
+    name=$1
+    shift
+    cargo run --locked --release -p horizon-cli -- render --samples 4 "$@" -o "target/$name.png" &&
+        cwebp -q 90 "target/$name.png" -o "static/$name.webp"
+}
+render_view preview
+render_view pole --spin 0.6 --radius 32 --inclination 12 --fov 61
+render_view kerr --spin 0.96 --radius 18 --inclination 65 --fov 56
+render_view rim --spin 0 --radius 34 --inclination 87 --fov 34
 ```
 
 Trunk embeds both shaders and `crates/optics/src/stars.bin` in the generated Wasm binary. After regenerating assets, rebuild with `trunk build --release --locked` and deploy the new `dist/` together.

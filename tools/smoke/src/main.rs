@@ -14,6 +14,19 @@ use tungstenite::{http::Uri, Message, WebSocket};
 const TIMEOUT: Duration = Duration::from_secs(45);
 const SHOT: &str = "horizon-smoke.png";
 
+// Coarse red-channel means track the shape of the disk without pinning
+// individual stars, animated emission or the renderer's sampling grid.
+type Disk = [[u32; 16]; 12];
+
+fn distance(a: &Disk, b: &Disk) -> u32 {
+    a.iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(a, b)| a.abs_diff(*b))
+        .sum::<u32>()
+        / (16 * 12)
+}
+
 fn main() -> Result<()> {
     let [base, endpoint]: [String; 2] = env::args()
         .skip(1)
@@ -154,7 +167,7 @@ impl Tab {
                 "bad stylesheet response: {url} {status:?} {mime}"
             );
             self.style = true;
-        } else if event["type"] == "Font" {
+        } else if event["type"] == "Font" || path.ends_with(".webp") {
             ensure!(
                 status == Some(200.0) && mime != "text/html",
                 "bad static response: {url} {status:?} {mime}"
@@ -234,48 +247,141 @@ impl Tab {
         Ok(())
     }
 
+    fn tab_to(&mut self, selector: &str) -> Result<()> {
+        let focused = format!("{selector}:focus");
+        for _ in 0..48 {
+            if self.find(&focused)? != 0 {
+                return Ok(());
+            }
+            self.key("Tab", 9)?;
+        }
+        bail!("{selector} not keyboard reachable")
+    }
+
+    fn renderer(&mut self) -> Result<()> {
+        self.until("renderer HUD matches the active canvas backend", |tab| {
+            let hud = tab.markup("#engine")?.to_ascii_lowercase();
+            for backend in ["webgpu", "webgl", "cpu"] {
+                if hud.contains(backend) {
+                    let selector = format!("canvas#sky[data-engine={backend}][width][height]");
+                    return Ok(tab.find(&selector)? != 0);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     fn mode(&mut self, mode: &str) -> Result<()> {
         self.click(&format!("[data-action=mode][data-value={mode}]"))?;
         self.wait_for(&format!("body[data-mode={mode}]"))
     }
 
-    fn screenshot(&mut self) -> Result<()> {
+    fn screenshot(
+        &mut self,
+        label: &str,
+        save: bool,
+        accept: impl Fn(&Disk) -> bool,
+    ) -> Result<Disk> {
+        self.renderer()?;
         let [x, y, right, bottom] = self.bounds("canvas#sky")?;
         ensure!(
             right - x > 400.0 && bottom - y > 300.0,
             "sky viewport too small"
         );
-        let shot = self.call(
-            "Page.captureScreenshot",
-            json!({"format": "png", "fromSurface": true}),
-        )?;
-        let bytes = STANDARD.decode(shot["data"].as_str().context("missing screenshot")?)?;
-        fs::write(SHOT, &bytes)?;
-        let mut reader = png::Decoder::new(bytes.as_slice()).read_info()?;
-        let mut pixels = vec![0; reader.output_buffer_size()];
-        let frame = reader.next_frame(&mut pixels)?;
-        ensure!(
-            matches!(frame.color_type, png::ColorType::Rgb | png::ColorType::Rgba),
-            "unexpected screenshot format"
-        );
-        let stride = frame.color_type.samples();
-        // Ignore all instrument chrome. The initial scene must contain both shadow
-        // and substantial illuminated disk, not just a bright status label on black.
-        let dx = (right - x) * 0.16;
-        let dy = (bottom - y) * 0.20;
-        let (mut dark, mut lit, mut total) = (0usize, 0usize, 0usize);
-        for row in (y + dy) as usize..((bottom - dy) as usize).min(frame.height as usize) {
-            for col in (x + dx) as usize..((right - dx) as usize).min(frame.width as usize) {
-                let i = (row * frame.width as usize + col) * stride;
-                let [r, g, b] = [pixels[i], pixels[i + 1], pixels[i + 2]];
-                dark += usize::from(r.max(g).max(b) < 45);
-                lit += usize::from(r > 110 && g > 45 && r >= b);
-                total += 1;
-            }
+        // Only compare the interior of the sky, never HUD, dialog or panel text.
+        let cell_w = ((right - x) * 0.68 / 16.0) as usize;
+        let cell_h = ((bottom - y) * 0.60 / 12.0) as usize;
+        let (width, height) = (16 * cell_w, 12 * cell_h);
+        let mut left = ((x + right - width as f64) / 2.0) as usize;
+        let mut top = ((y + bottom - height as f64) / 2.0) as usize;
+        let mut params = json!({"format": "png", "fromSurface": true});
+        if !save {
+            params["clip"] =
+                json!({"x": left, "y": top, "width": width, "height": height, "scale": 1});
+            (left, top) = (0, 0);
         }
-        ensure!(total > 0 && dark > total / 20 && lit > total / 500,
-            "sky blank or uninitialized: {dark} dark and {lit} illuminated pixels of {total}; see {SHOT}");
+        let mut disk = [[0; 16]; 12];
+        // A scene can change in the panel before the first GPU frame or CPU
+        // preview arrives. Wait for pixels, not a fixed delay or frame count.
+        self.until(label, |tab| {
+            let shot = tab.call("Page.captureScreenshot", params.clone())?;
+            let bytes = STANDARD.decode(shot["data"].as_str().context("missing screenshot")?)?;
+            let mut reader = png::Decoder::new(bytes.as_slice()).read_info()?;
+            let mut pixels = vec![0; reader.output_buffer_size()];
+            let frame = reader.next_frame(&mut pixels)?;
+            ensure!(
+                matches!(frame.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
+                    && left + width <= frame.width as usize
+                    && top + height <= frame.height as usize,
+                "unexpected screenshot format or bounds"
+            );
+            let stride = frame.color_type.samples();
+            let (mut dark, mut lit) = (0usize, 0usize);
+            disk = [[0; 16]; 12];
+            for row in 0..height {
+                let start = ((top + row) * frame.width as usize + left) * stride;
+                let band = &mut disk[row / cell_h];
+                for col in 0..width {
+                    let i = start + col * stride;
+                    let [r, g, b] = [pixels[i], pixels[i + 1], pixels[i + 2]];
+                    dark += usize::from(r.max(g).max(b) < 45);
+                    lit += usize::from(r > 110 && g > 45 && r >= b);
+                    band[col / cell_w] += u32::from(r);
+                }
+            }
+            let total = width * height;
+            if dark <= total / 20 || lit <= total / 500 {
+                return Ok(false);
+            }
+            for mean in disk.iter_mut().flatten() {
+                *mean /= (cell_w * cell_h) as u32;
+            }
+            if !accept(&disk) {
+                return Ok(false);
+            }
+            if save {
+                fs::write(SHOT, &bytes)?;
+            }
+            Ok(true)
+        })?;
+        Ok(disk)
+    }
+
+    fn scene(&mut self, value: &str, metric: &str) -> Result<()> {
+        self.click("[data-action=views]")?;
+        self.wait_for("#views-dialog[open]")?;
+        self.click(&format!(
+            "#views-dialog [data-action=scene][data-value={value}]"
+        ))?;
+        self.wait_for("#views-dialog:not([open])")?;
+        self.wait_for(
+            "body[data-mode=flight] #panel select[data-key=quality] option[value='2']:checked",
+        )?;
+        let reading = self.markup("#panel #hz-metric")?;
+        ensure!(
+            reading.contains(metric),
+            "{value}: expected {metric}, got {reading}"
+        );
         Ok(())
+    }
+
+    fn focus_view(&mut self) -> Result<()> {
+        let normal = self.bounds("#sky")?;
+        self.click("#stage [data-action=focus]")?;
+        self.wait_for("body.focus-view")?;
+        self.until("immersive sky expands", |tab| {
+            let [x, y, right, bottom] = tab.bounds("#sky")?;
+            Ok(right - x > normal[2] - normal[0] && bottom - y > normal[3] - normal[1])
+        })?;
+        self.key("Escape", 27)?;
+        self.wait_for("body:not(.focus-view)")?;
+        self.until("Escape restores the sky viewport", |tab| {
+            Ok(tab
+                .bounds("#sky")?
+                .iter()
+                .zip(normal)
+                .all(|(a, b)| (a - b).abs() < 1.0))
+        })
     }
 
     fn benchmark(&mut self) -> Result<()> {
@@ -328,40 +434,48 @@ impl Tab {
             Ok(tab.html && tab.style && tab.script && tab.wasm.is_some())
         })?;
         self.wait_for("body[data-mode=flight] #panel [data-key]")?;
-        self.wait_for("canvas#sky[data-engine][width][height]")?;
-        self.until("active renderer", |tab| {
-            let engine = tab.markup("#engine")?.to_ascii_lowercase();
-            Ok(["webgpu", "webgl", "cpu"]
-                .iter()
-                .any(|name| engine.contains(name)))
-        })?;
+        self.renderer()?;
+        if self.find("body.paused")? != 0 {
+            self.click("[data-action=play]")?;
+            self.wait_for("body:not(.paused)")?;
+        }
         let clock = self.markup("#clock")?;
         self.until("simulation clock advancing", |tab| {
             Ok(tab.markup("#clock")? != clock)
         })?;
-        self.screenshot()?;
+        let initial = self.screenshot("illuminated disk and shadow", true, |_| true)?;
         self.click("[data-action=play]")?;
         self.wait_for("body.paused")?;
         self.click("[data-action=play]")?;
         self.wait_for("body:not(.paused)")?;
+        self.mode("flight")?;
+        self.tab_to("#panel select[data-key=quality]")?;
+        self.key("End", 35)?;
+        self.wait_for("#panel select[data-key=quality] option[value='2']:checked")?;
+        self.scene("kerr", "Kerr")?;
+        let kerr = self.screenshot("Kerr changes the rendered disk", false, |disk| {
+            distance(disk, &initial) > 5
+        })?;
         self.click("#sky")?;
         self.wait_for("body.paused[data-mode=lab]")?;
+        // For a*=0.96, the outer horizon is 1 + sqrt(1 - a*²) = 1.28 r_g.
+        let horizon = self.markup("#panel #hz-horizon")?;
+        ensure!(
+            horizon.contains("1.280"),
+            "wrong Kerr horizon in Lab: {horizon}"
+        );
+        self.scene("classic", "Schwarzschild")?;
+        self.screenshot("classic restores the initial disk", false, |disk| {
+            distance(disk, &initial) < distance(disk, &kerr)
+        })?;
+        self.focus_view()?;
         self.mode("cinema")?;
         self.mode("observatory")?;
         self.mode("experiments")?;
         self.wait_for("select[data-key=experiment] option[value='1']:checked")?;
         self.wait_for("#panel #hz-status")?;
         // Tab through actual focus order, then use native select navigation.
-        for _ in 0..32 {
-            self.key("Tab", 9)?;
-            if self.find("select[data-key=experiment]:focus")? != 0 {
-                break;
-            }
-        }
-        ensure!(
-            self.find("select[data-key=experiment]:focus")? != 0,
-            "experiment selector not keyboard reachable"
-        );
+        self.tab_to("select[data-key=experiment]")?;
         self.key("End", 35)?;
         self.wait_for("select[data-key=experiment] option[value='15']:checked")?;
         self.wait_for("#panel #hz-source")?;
