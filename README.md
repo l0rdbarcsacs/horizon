@@ -1,73 +1,205 @@
-# HORIZON
+# [![HORIZON — A black hole laboratory in Rust](.github/readme/horizon.webp)](https://horizon.cerberus.cl/)
 
-[Fly](https://horizon.cerberus.cl/) · [Observe](https://horizon.cerberus.cl/?mode=observatory) · [Infer](https://horizon.cerberus.cl/?mode=oracle) · [Native Vulkan](#titan-native-vulkan) · [Run locally](#run-locally)
+<p align="center">
+  <a href="https://horizon.cerberus.cl/"><strong>Launch the simulator</strong></a> ·
+  <a href="#run-locally">Run locally</a> ·
+  <a href="#titan-native-vulkan">Native Vulkan</a> ·
+  <a href="#observatory-and-oracle">Fit a black hole</a> ·
+  <a href="#rust-end-to-end">Explore the Rust code</a>
+</p>
 
-Explore a rotating black hole from a moving observer’s frame. Trace the light reaching a single pixel, compare coordinate time with the observer’s clock, or follow one flash along two paths around the hole.
+**Where did the light in this pixel come from?** [Pick a ray on the bright arc](https://horizon.cerberus.cl/?mode=lab&spin=0.9&inclination=75&u=-0.4&v=0.1&quality=2). Follow it backward through the curved spacetime of a rotating black hole. Move a little closer to the shadow and a neighboring ray can wind around the hole again, cross the disk twice or never escape.
 
-[![HORIZON render showing the black hole’s shadow and the lensed arcs of the accretion disk](static/preview.webp)](https://horizon.cerberus.cl/)
+**Can you work backward from a telescope measurement?** Simulate a black hole of known mass, spin and inclination. Observe it with eight radio telescopes, hide those three numbers and see how closely the measurements pin them down.
+
+**HORIZON is written end to end in Rust.** Even the [GPU shaders](gpu/shader/src/lib.rs) start as Rust. The same optics run in the browser through WebAssembly and WebGPU, on desktop through Vulkan, and offline on CPU cores. The Bayesian sampler runs locally too. No account, rendering server or Python environment required.
+
+| [Polar orbit](https://horizon.cerberus.cl/?mode=flight&spin=0.6&radius=32&inclination=12&fov=61) | [Frame dragging](https://horizon.cerberus.cl/?mode=flight&spin=0.96&radius=18&inclination=65&fov=56) | [Edge on](https://horizon.cerberus.cl/?mode=flight&spin=0&radius=34&inclination=87&fov=34) |
+|:---:|:---:|:---:|
+| [![A nearly face-on disk at 12 degrees](static/pole.webp)](https://horizon.cerberus.cl/?mode=flight&spin=0.6&radius=32&inclination=12&fov=61) | [![The inner disk around a hole with spin 0.96](static/kerr.webp)](https://horizon.cerberus.cl/?mode=flight&spin=0.96&radius=18&inclination=65&fov=56) | [![Light from the far side of the disk bends above and below the shadow](static/rim.webp)](https://horizon.cerberus.cl/?mode=flight&spin=0&radius=34&inclination=87&fov=34) |
 
 ## Explore a scene
 
-- **Flight:** Drag to orbit, scroll or pinch to zoom. Open **Controls** with `C`. Select **Volume** to adjust plasma density and scale height, or **Opaque** for the original surface disk.
-- **Free flight:** Drag or use arrow keys to look. Move forward/back with `W`/`S`, strafe with `A`/`D`, rise/descend with `R`/`V` and roll with `Q`/`E`. Hold the corresponding pad controls on a touch screen. These are changes of viewpoint, not a physical rocket trajectory. The separate orbit and free-fall observers determine measured velocities.
-- **[Echoes](https://horizon.cerberus.cl/?mode=echoes):** Emit one flash and drag the coordinate map to change perspective. Jump to either arrival, scrub back to emission, or switch to **Observer sky** to see where the two images appear. Change the source separation or mass in **Controls**. Export the diagram as SVG or both time-stamped paths as CSV or JSON.
-- **Views:** Choose **First light**, **Polar orbit**, **Frame dragging** or **Edge on** to start in Flight with a preset camera. Each preset resets the clock and keeps your quality setting.
-- **Focus:** Press `F` or use the button in the view to hide the controls and readouts. Press `Esc` or `F` to bring them back.
-- **Lab:** Click or tap the image to pause and trace a ray. Press `Enter` with the view focused to inspect the center. Compare the path, disk crossings and final fate.
-- **Experiments:** Select HZ-001 through HZ-015. Press `Space` to pause or resume, scrub the timeline and compare the clocks.
-- **Share** copies a link to the view. **Export** saves a display PNG, scene-linear HDR OpenEXR, simulation state as JSON or the inspected ray’s samples as CSV.
+- **[Flight](https://horizon.cerberus.cl/)** — drag to orbit, scroll or pinch to zoom. Switch to **Free flight** to fly through the scene. In **Controls**, change the spin, plasma density and disk thickness. Pause on **High** quality to let the GPU refine the fine arcs.
+- **[Lab](https://horizon.cerberus.cl/?mode=lab&spin=0.9&inclination=75&u=-0.4&v=0.1)** — select a pixel and scrub through its trajectory. Compare the conserved quantities, disk crossings and final fate. Export the samples as CSV.
+- **[Cinema](https://horizon.cerberus.cl/?mode=cinema)** — ride with an orbiting observer. Compare the observer's clock with coordinate time, hide the instruments and export a still or a camera snapshot.
+- **[Experiments](https://horizon.cerberus.cl/?mode=experiments&experiment=1)** — work through 15 guided setups. [Reverse the spin](https://horizon.cerberus.cl/?mode=experiments&experiment=7), [fall from 12 gravitational radii](https://horizon.cerberus.cl/?mode=experiments&experiment=9) or [probe subpixel offsets near the shadow](https://horizon.cerberus.cl/?mode=experiments&experiment=14).
+- **[Benchmark](https://horizon.cerberus.cl/?mode=benchmark)** — record frame intervals, CPU submission times and available GPU timings. Export the backend, actual resolutions and p50/p95/p99 measurements as JSON.
 
-### Export a still image
+<details>
+<summary><strong>Browser controls, touch gestures and image export</strong></summary>
 
-The browser takes a snapshot of the scene settings when you start a PNG or OpenEXR export and renders a new image. It keeps the viewing area’s aspect ratio, including in portrait orientation.
+| Action | Controls |
+|---|---|
+| Move in free flight | `W` / `S` forward and back, `A` / `D` strafe, `R` / `V` rise and descend, `Q` / `E` roll. On touch screens, hold the direction pads. |
+| Look and zoom | Drag or use the arrows. Scroll, pinch or press `+` / `−` to zoom. |
+| Inspect light | Click or tap the image, or press `Enter` with the view focused to trace the center ray. |
+| Control the view | `Space` pauses or resumes, `C` toggles controls, `F` toggles focus and `Esc` restores the interface. |
+| Revisit a scene | **Views** resets the camera and clock, keeping quality. **Share** copies a link. **Export → JSON** saves the state for native rendering. |
 
-- **Display** uses the stage’s CSS width and height multiplied by the browser’s device pixel ratio, not the live canvas resolution, which may be reduced during motion.
-- **HD** targets **1,920 px** on the longer edge and **4K** targets **3,840 px**. All three sizes are limited to **4,096 × 2,160 pixels in total** and **16,384 px per edge**. A square 4K export, for example, will have a shorter edge than requested.
+Free flight moves the viewpoint. The orbit and free-fall observer models determine the physical velocities and clock rates.
 
-Choose **1**, **4** or **9** samples per pixel. The browser traces these rays on the CPU and averages them in linear light. More samples can smooth narrow arcs but take longer to render. PNG applies exposure and the selected display transform. OpenEXR stores scene-linear RGB before exposure or tone mapping. Neither format copies the GPU’s live antialiasing or bloom.
+**Export** traces a new image on the CPU at 1, 4 or 9 samples per pixel, averaging in linear light. PNG applies exposure and the display transform. OpenEXR preserves scene-linear HDR values. Neither copies live bloom or GPU antialiasing.
 
-## Rendering on your device
+**Display** uses the stage size times the device pixel ratio. **HD** and **4K** target 1,920 and 3,840 pixels on the longer edge. The aspect ratio is preserved, subject to a total budget of 4,096 × 2,160 pixels and a 16,384-pixel limit per edge.
 
-The status readout shows the active backend and canvas size. On capable WebGPU devices, a Rust-GPU compute shader traces the ray map in 8 × 8 workgroups. WebGL 2 and devices without the required compute support run the same ray calculation in a fragment shader. If initialization fails or a device is lost, the browser tries the next backend: WebGPU → WebGL 2 → WASM CPU. The CPU renders a coarse preview and refines it in slices. **Canvas unavailable** means no rendering path could start.
+</details>
 
-**Fast** uses the smallest live pixel budget, **Balanced** allows more detail, and **High** traces the largest ray map when the device permits. For a still view, select **High**, press `Space` to pause and leave the camera steady. The GPU progressively combines subpixel samples to smooth disk edges and narrow arcs. Moving the camera or resuming playback restarts refinement. Touch devices and software renderers use smaller pixel budgets.
+## HZ-001: One flash, two arrivals
 
-During live playback in the **Cinematic** view on hardware GPUs, **Balanced** and **High** trace extra subpixel rays only near sharp transitions, such as where neighboring rays switch from capture to escape. The renderer averages the light before tone mapping and smooths edges in the tone-mapped image. Software GPUs use a single plasma column with a simpler spiral texture, omit live retracing and bloom, and retain progressive sampling when paused. **Scientific** skips these cinematic effects. The WASM CPU preview does not run the GPU postprocessing passes.
+[Emit a flash in Echoes](https://horizon.cerberus.cl/?mode=echoes). Light from the same event reaches the detector from opposite sides of the black hole. The white path sweeps 170°, the amber path 190°. For a nonrotating hole of four million solar masses, the detector sees the second image **33.7198493827 seconds** after the first.
 
-**Benchmark** separates browser frame intervals, CPU draw-call times and GPU samples. Where WebGPU timestamp queries or WebGL 2 disjoint timers are available, GPU time spans a fresh ray map through display shading, not presentation. Readback is asynchronous; unavailable or disjoint results are not counted. CPU updates may cover only part of an image. Export JSON to compare timings, backends and actual resolutions across runs.
+<a href="https://horizon.cerberus.cl/?mode=echoes">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset=".github/readme/echoes-still.webp">
+    <img src=".github/readme/echoes.webp" alt="Echoes replay: a single flash leaves the emitter at 12 gravitational radii and reaches the detector at 6 gravitational radii along two curved paths, 33.720 seconds apart.">
+  </picture>
+</a>
+
+Try doubling the mass. The paths keep their shape, but the delay in seconds doubles. Switch from **3D map** to **Observer sky** to see where the two images appear. Export the diagram as SVG or both time-stamped paths as CSV or JSON.
+
+<details>
+<summary><strong>Check the delay against an independent 192-bit solution</strong></summary>
+
+From a local checkout:
+
+```sh
+cargo run --locked --release -p horizon-cli -- flash --mass 4000000
+```
+
+The [flash solver](crates/physics/src/flash.rs) finds the turning point of each light path. The [reference calculation](crates/reference/src/lib.rs) uses Carlson symmetric elliptic integrals at 192-bit precision, independently of the numerical ray tracer. The command reports `observer_delay_seconds`, `absolute_error_tg` and `validated`. It exits unsuccessfully if the delay error exceeds 10⁻⁶ gravitational time units, the analytic bounds fail or the frequency ratio differs from √5/2 by more than 10⁻⁹.
+
+The source and detector are static at 12 and 6 gravitational radii. Both paths lie in one equatorial plane. The observable is a difference in **proper time on one detector**, not the travel time of either ray. Echoes starts at emission; [the fixed HZ-001 exercise](https://horizon.cerberus.cl/?mode=experiments&experiment=1) starts at arrival A. In Echoes you can vary the source separation from 145° to 179.9°.
+
+In exported JSON, multiply `time` (coordinate time) or `proper` (observer time) by `constants.tg_seconds` for seconds. HZ-001 also exports `flash.observer_delay_seconds`.
+
+</details>
+
+## OBSERVATORY and ORACLE
+
+### What can eight telescopes see?
+
+[Open this synthetic Sgr A* observation](https://horizon.cerberus.cl/?mode=observatory&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024). Over eight hours, Earth rotates the array through different views of the source. Each pair of telescopes measures a spatial frequency of the image, called a **complex visibility**. The gaps in the middle panel are information the array never collected.
+
+[![Left to right: the simulated source, the spatial frequencies sampled by the array, and the restored CLEAN map](.github/readme/observatory.webp)](https://horizon.cerberus.cl/?mode=observatory&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024)
+
+Disable **ALMA** and **APEX** in Chile. Watch which tracks disappear and how the dirty beam changes. Restore the stations and vary the frequency, noise or number of Högbom CLEAN iterations. The restoring beam sets the angular resolution, not the size of the downloaded PNG.
+
+### Can you recover the hidden black hole?
+
+[Open the same observation in ORACLE](https://horizon.cerberus.cl/?mode=oracle&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024) and select **Fit model**. The sampler receives **214 complex visibilities**. Neither the true mass, spin and inclination nor the reconstructed image enter the likelihood. Four chains explore the parameters against an atlas of 300 Kerr models.
+
+[![ORACLE shows 4,096 posterior draws. The diagonal ridge reveals a correlation between mass and spin; the table reports medians, intervals and convergence diagnostics.](.github/readme/oracle.webp)](https://horizon.cerberus.cl/?mode=oracle&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024)
+
+The diagonal ridge shows how a higher spin can compensate for a higher mass. For an input of **4.220 million solar masses**, the median estimate is **4.282 million**. The chains agree, yet the true mass and spin fall just outside their central 68% intervals in this run. Change the noise seed and repeat. Convergence does not guarantee that a particular interval contains the truth.
+
+**Take the experiment with you.** Export **Observation JSON** and import it in **Controls** on another device, or pass it to the Rust CLI. The file contains the target, frequency and samples, without the simulation parameters or noise seed. Imported files stay local. You can cancel a fit without losing the data and export samples, predictions and residuals.
+
+<details>
+<summary><strong>Reproduce the two figures from the terminal</strong></summary>
+
+After the [native build](#run-locally), run these commands from the repository root. The noise seed controls the measurement; the sampler seed controls the chains.
+
+```sh
+cli=target/release/horizon-cli
+
+$cli observe --target sgra --mass 4220000 --spin 0.39 --inclination 53.5 \
+  --frequency 230 --hours 8 --sigma 0.02 --seed 5678 \
+  -o observed.json --csv measurements.csv --image source.png
+
+$cli reconstruct -i observed.json --iterations 80 -o restored.png \
+  --dirty dirty.png --beam beam.png --residual clean-residual.png
+
+$cli infer -i observed.json --draws 1024 --seed 2027 -o posterior.json \
+  --csv samples.csv --image fit-residual.png
+```
+
+`clean-residual.png` shows what remains after deconvolution. `fit-residual.png` projects the **observed minus predicted** visibilities back onto the sky. Those are different questions. The [round-trip test](crates/radio/tests/roundtrip.rs) also checks recovery for a source between atlas nodes, across a JSON serialization boundary.
+
+</details>
+
+<details>
+<summary><strong>Array geometry, emission law, priors and uncertainty</strong></summary>
+
+- **Array.** ALMA, APEX, SMT, LMT, JCMT, SMA, Pico Veleta and the South Pole Telescope. The [array simulator](crates/radio/src/array.rs) projects Earth-fixed station positions over 16 scans, requiring both ends of a baseline to see the target at 10° elevation or higher. Removing a station preserves the noise on the surviving baselines.
+- **Source.** The [radio model](crates/radio/src/model.rs) ray-traces a stationary, optically thin equatorial disk, not the cinematic RGB image. The 64 × 64 field spans 36 gravitational radii and contains 1 Jy of compact flux. Distances are fixed at 8.2 kpc for Sgr A* and 16.8 Mpc for M87*.
+- **Data.** The Fourier convention is `exp(−2πi(ux + vy))`, east right and north up. `horizon.visibility.v1` uses Gλ for `u,v` and Jy for `re,im,sigma`. Noise is independent Gaussian noise with RMS `sigma` per real and imaginary component. Supply only measured rows, not conjugate copies. Imaging uses natural weighting.
+- **Inference.** Four Metropolis–Hastings chains discard 192 warmup steps each. Priors are uniform in mass (70–130% of the reference mass), signed spin (−0.9 to +0.9) and cos(inclination) (15°–85°). An assumed 0.015 Jy interpolation uncertainty is added in quadrature per component. The reported estimates are marginal medians, not necessarily a joint maximum. Check the 16–84% intervals, split R̂, acceptance and residuals. The inference assumes fixed distance, flux, position angle, phase center and emission law.
+
+</details>
+
+<details>
+<summary><strong>Optional GPU search with Burn</strong></summary>
+
+The [Burn/WGPU tool](tools/oracle/src/search.rs) trains a small neural surrogate on 1,024 examples from this observation, checks 128 held-out examples and ranks 32,768 candidate starting points. The atlas evaluates the finalists against the unassisted starting point. The physical likelihood still determines Metropolis acceptance. This optional step requires a compatible GPU; ordinary inference does not.
+
+```sh
+cargo run --locked --manifest-path tools/oracle/Cargo.toml -- \
+  -i observed.json --seed 2027 --draws 1024 -o accelerated.json
+```
+
+</details>
+
+### Compare with the Event Horizon Telescope
+
+[Switch to M87*](https://horizon.cerberus.cl/?mode=observatory&radio_target=m87) to compare the model with **8,058 public measurements** from April 11, 2017. The [comparison](crates/radio/src/eht.rs) evaluates the model at the center of each sampled UV cell and normalizes the two amplitude profiles separately at short baselines.
+
+These are real EHT amplitudes, **not a measurement of M87* spin**. ORACLE does not treat their phases as calibrated inputs. In the following command, `public.csv` contains the comparison and `simulated-m87.json` contains only simulated visibilities.
+
+```sh
+target/release/horizon-cli observe --target m87 --eht public.csv -o simulated-m87.json
+```
 
 ## Run locally
 
-Start with [rustup](https://rustup.rs/) and a native linker. Run commands from the repository root. The stable build uses the checked-in shaders and binary star atlas; neither nightly Rust nor a catalog download is required.
+Start with [rustup](https://rustup.rs/) and a native linker. The repository pins Rust **1.100.1** and includes the generated shaders and scientific data. A normal build needs neither nightly Rust nor a catalog download.
 
 ```sh
 git clone https://github.com/l0rdbarcsacs/horizon.git
 cd horizon
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-cargo install --locked --version 0.22.2 trunk
-cargo install --locked --version 0.2.130 wasm-bindgen-cli
+cargo build --locked --release -p horizon-titan -p horizon-cli
+```
+
+For a CPU-only setup, build just `horizon-cli`. All examples below run from the repository root.
+
+### TITAN: native Vulkan
+
+Use a Vulkan-capable GPU and driver. The Linux viewer supports Wayland and X11. This requests a 4K window, the highest integration budget and a nearly extremal Kerr black hole:
+
+```sh
+target/release/horizon-titan --width 3840 --height 2160 --quality 2 \
+  --disk volume --spin 0.998 --inclination 82 --fov 56
+```
+
+Drag or use the arrows to orbit, right-drag to look, scroll to zoom, use `W` / `S` to move in or out and `Z` / `X` to roll. `F` toggles free flight: drag to look, use `WASD` to move, `Q` / `E` to descend or rise and `Shift` to boost. `Space` pauses time, `R` resets, `P` saves a PNG and `Esc` quits.
+
+<details>
+<summary><strong>Render the cover with TITAN, without a window</strong></summary>
+
+This renders the 7,680 × 3,072 source image behind the wordmark. The README uses a downsampled WebP with the title overlaid.
+
+```sh
+target/release/horizon-titan --headless --paused --frames 1 --warmup 0 \
+  --width 7680 --height 3072 --quality 2 --disk volume --spin 0.35 \
+  --inclination 77 --fov 53 --radius 25 --yaw -28 --roll -10 \
+  --pitch 3 --time 31 -o horizon-cover.png
+```
+
+</details>
+
+### Browser: Rust to WebAssembly
+
+```sh
+cargo install --locked --version '=0.22.2' trunk
+cargo install --locked --version '=0.2.130' wasm-bindgen-cli
 trunk serve --release --locked
 ```
 
-Open [127.0.0.1:8137](http://127.0.0.1:8137/). Append `?engine=webgl2` to skip WebGPU or `?engine=cpu` to try software rendering. Use localhost or HTTPS for WebGPU and clipboard access.
+Open [127.0.0.1:8137](http://127.0.0.1:8137/). Use localhost or HTTPS for WebGPU and clipboard access. Try `?engine=webgl2` to skip WebGPU or `?engine=cpu` to force the software preview.
 
-For a static release, run `trunk build --release --locked`. Trunk compiles the `horizon-web` binary to WebAssembly and generates the browser glue. Publish **all of `dist/`**, including `pkg/`, `static/` and the generated `_headers`. Only the fingerprinted files present in `pkg/` receive immutable caching. Serve Wasm as `application/wasm`; missing assets must return 404 without immutable caching, not the HTML shell. [Wrangler configuration](wrangler.jsonc) targets `horizon.cerberus.cl`.
+### From a browser scene to 8K and OpenEXR
 
-## TITAN: native Vulkan
-
-Use a Vulkan-capable GPU and driver. Linux windows support Wayland and X11. For a display-free benchmark, `--headless` renders a fixed sequence, waits for the last GPU submission and prints JSON. It excludes startup, warmup and PNG readback. `--sweep` changes the camera every frame to prevent reuse of a stationary ray map. This is throughput, not the refresh rate of a window.
-
-```sh
-cargo build --locked --release -p horizon-titan -p horizon-cli
-target/release/horizon-titan --spin 0.78 --disk volume --quality 2
-target/release/horizon-titan --headless --width 1920 --height 1080 --frames 120 --warmup 10 --quality 1 --disk volume --sweep 12
-```
-
-Drag or use the arrows to orbit, right-drag to look, scroll to zoom, use `W`/`S` to move in/out and `Z`/`X` to roll. `F` switches to free flight: drag to look, move with `WASD`, descend/rise with `Q`/`E` and hold `Shift` to boost. `Space` pauses time, `R` resets, `P` takes a PNG and `Esc` closes the window.
-
-### From browser to 8K or a camera path
-
-In Flight, use **Export → JSON** to save a scene. Give two snapshots with the same disk, display profile and quality the names `start.json` and `end.json`. A scene supplies the camera and material settings, not the output dimensions. The Vulkan viewer uses the interactive shader; the offline CLI traces the individual rays on the CPU.
+In Flight, use **Export → JSON** to save `start.json`. Move the camera and save `end.json` with the same disk, display profile and quality. The [scene format](crates/scene/src/lib.rs) preserves the lens, camera, time and material settings. You choose the output resolution independently.
 
 ```sh
 target/release/horizon-titan --scene start.json --paused
@@ -76,99 +208,119 @@ target/release/horizon-cli render --scene start.json --width 96 --height 54 --sa
 target/release/horizon-cli render --scene start.json --scene end.json --frames 24 --preset hd -o shot.png
 ```
 
-The sequence runs from `shot-00000.png` through `shot-00023.png` and refuses to replace existing frames. Repeat `--scene` for more keyframes. Orientation follows the shorter angular arc; radius interpolates relative to the event horizon. This is a camera move, not a solved observer trajectory.
+TITAN uses the interactive shaders. The offline CLI distributes rays across CPU cores with Rayon. It accepts square sample counts from 1 to 1,024. Test high sampling on a small frame first: 8K UHD at 1,024 samples would trace **33,973,862,400 rays**.
 
-`--samples` accepts perfect squares from 1 to 1,024. Start with a small preview: 7,680 × 4,320 at 1,024 samples means **33,973,862,400 rays** for a single frame. PNG is display-referred; EXR stores linear RGB before exposure.
+The sequence includes both endpoints, from `shot-00000.png` to `shot-00023.png`, and refuses to replace existing frames. Repeat `--scene` for additional keyframes. Angles follow the shorter arc and camera height interpolates relative to the horizon. This is a camera path, not a solved observer trajectory.
 
-## OBSERVATORY and ORACLE
+## Performance and precision
 
-1. Open [Observatory](https://horizon.cerberus.cl/?mode=observatory) and compare the injected source with the restored map. Disable a station to see which spatial frequencies disappear and how the dirty beam changes. **Live sky** returns to the visual black hole.
-2. Select **Open Oracle → Fit model**. Compare the posterior intervals with the injected values. Inspect the mass–spin correlation, residuals and convergence warning. Increase the number of draws if the chains disagree. **Cancel fit** stops sampling and keeps the measurements.
-3. Export **Observation JSON**, then load it in **Controls** on another device or supply it to `infer`. The file carries calibrated complex samples, not the injected mass, spin or inclination. Imported files stay local and are not encoded in share links.
+Measured on an **NVIDIA GeForce RTX 3070, 8 GB**, Linux, Vulkan, 1,920 × 1,080, volumetric disk, 12° camera sweep. These are single-run **offscreen** measurements of the [native renderer](crates/titan/src/gpu.rs), not monitor refresh rates or a promise for other GPUs.
+
+| TITAN quality | Mean frame time | Throughput |
+|---|---:|---:|
+| Balanced (`1`) | 6.88 ms | 145.3 FPS |
+| High (`2`) | 11.05 ms | 90.5 FPS |
+
+```sh
+for quality in 1 2; do
+  target/release/horizon-titan --headless --width 1920 --height 1080 \
+    --disk volume --quality "$quality" --warmup 10 --frames 120 --sweep 12
+done
+```
+
+The moving camera forces a fresh ray map each frame. Timing starts after warmup and ends after the GPU finishes the last submission. Startup and PNG readback are excluded. A stationary view can reuse the ray map.
+
+<details>
+<summary><strong>Trace an individual ray and compare the interactive kernel with the reference</strong></summary>
 
 ```sh
 cli=target/release/horizon-cli
-$cli observe --target sgra --mass 4220000 --spin 0.39 --inclination 53.5 --sigma 0.02 --seed 5678 -o observed.json --csv measurements.csv --image source.png
-$cli reconstruct -i observed.json --iterations 80 --dirty dirty.png --beam beam.png --residual clean-residual.png -o restored.png
-$cli infer -i observed.json --draws 512 --seed 91 -o posterior.json --csv samples.csv --image fit-residual.png
-$cli observe --target m87 --eht public.csv -o simulated-m87.json
+$cli ray --spin 0.9 --inclination 75 --u -0.4 --v 0.1 -o path.csv
+$cli render --precision f64 --width 128 --height 72 --disk thin -o reference.exr
+$cli benchmark --width 64 --height 36 --frames 4 --sweep 12
+$cli tables --kind shadow --samples 256 -o shadow.csv
+$cli tables --kind transfer --samples 256 -o transfer.csv
 ```
 
-**Measurement model.** This is a synthetic radio experiment, not a Fourier transform of the cinematic RGB sky. A 64 × 64 Kerr image spans 36 gravitational radii and models a stationary equatorial emitter with 1 Jy compact flux. The target sets the distance (Sgr A*: 8.2 kpc; M87*: 16.8 Mpc). Eight sites, including ALMA and APEX in Chile, sample projected baselines as Earth rotates. The complex Fourier convention is `exp(-2πi(ux + vy))`, east right and north up. JSON uses Gλ for `u,v` and Jy for `re,im,sigma`; `sigma` is the independent Gaussian RMS of **each** quadrature. Supply only measured rows, not their conjugates. Imaging uses natural weights and Högbom CLEAN. The restoring beam, rather than the exported PNG dimensions, sets the angular resolution.
+`ray` writes the trajectory to CSV and reports the fate, constants of motion and disk crossings on stderr. Camera arguments use degrees; trajectory angles use radians. Distance and time units are `r_g = GM/c²` and `t_g = GM/c³`. The native benchmark compares the same rays across `f32` rendering budgets and an `f64` solver. The material model remains `f32`. For volumetric rendering, compare ray fates and radiance rather than surface crossings alone.
 
-**Inference limits.** ORACLE compares the visibilities, not the CLEAN map, with an interpolated atlas of 300 Kerr models. Four Metropolis–Hastings chains discard 192 warmup steps each. The browser uses sampler seed 2027, independent of the thermal noise seed. Priors are uniform in mass (70–130% of the target reference), signed spin (−0.9 to +0.9) and cos(inclination) (15°–85°). The likelihood adds 0.015 Jy per component in quadrature for interpolation uncertainty. The reported estimates are marginal medians, not necessarily a joint maximum. Check the 16–84% intervals, split R̂ and residuals. The fixed flux, geometry, emission law and phase calibration make these **conditional** estimates. Agreement between chains does not establish a unique physical solution.
+</details>
 
-**Public comparison.** The [M87* view](https://horizon.cerberus.cl/?mode=observatory&radio_target=m87) compares a simulated model with 8,058 [EHT-HOPS network-calibrated Stokes I measurements](https://github.com/eventhorizontelescope/2019-D01-01/tree/27ae76aacb9067a83388395c3826012b97aac371) from April 11, 2017 ([PDDL](https://github.com/eventhorizontelescope/2019-D01-01/blob/27ae76aacb9067a83388395c3826012b97aac371/LICENSE.txt), [methods](https://doi.org/10.3847/2041-8213/ab0c57)). The two amplitude profiles are normalized separately at short baselines. The public data are **not** phase-calibrated inputs to ORACLE. The M87* JSON above contains simulated data; only `public.csv` contains the comparison.
+<details>
+<summary><strong>How the browser adapts to your GPU</strong></summary>
 
-**Optional neural initialization.** The isolated [Burn/WGPU tool](tools/oracle) trains a small surrogate on this observation, reports holdout error and scores 32,768 proposals. The atlas rechecks candidates against the unassisted starting point. Only the physical likelihood determines Metropolis acceptance. A compatible GPU is required for this tool, not for browser or CLI inference.
+The browser tries **WebGPU → WebGL 2 → WebAssembly CPU** if initialization fails or a device is lost. Capable WebGPU devices trace the ray map in 8 × 8 compute workgroups. WebGL 2 and devices without the required compute support use a fragment shader. The CPU preview refines the scene in slices without GPU postprocessing.
 
-```sh
-cargo run --locked --manifest-path tools/oracle/Cargo.toml -- -i observed.json --seed 91 --draws 512 -o accelerated.json
-```
+Fast, Balanced and High set the live pixel budget. During cinematic playback on hardware GPUs, Balanced and High retrace subpixel rays near sharp transitions. The renderer averages light before tone mapping and smooths the displayed edges. A paused, stationary view accumulates additional samples. Camera motion or playback resets accumulation. Touch devices and software renderers have smaller budgets; software GPUs omit live retracing and bloom.
 
-## HZ-001: One flash, two arrivals
+The web benchmark distinguishes frame pacing from CPU draw-call time. Where WebGPU timestamps or WebGL 2 disjoint timers are available, GPU timings span a fresh ray map through display shading, excluding presentation. Readback is asynchronous. Unavailable or disjoint samples are not counted.
 
-[Open HZ-001 online](https://horizon.cerberus.cl/?mode=experiments&experiment=1). A static source at 12 gravitational radii flashes once. A static observer at 6 gravitational radii sees it along two paths sweeping 170° and 190° around a nonrotating hole. For **4 million solar masses**, the second image arrives **33.7198493827 s** after the first on the observer’s clock.
+</details>
 
-The measurable delay is the difference between arrival times on one local clock (proper time `τ`), not either ray’s coordinate travel time `t`. To compare clocks outside the app, export JSON: multiply `time` (coordinate) or `proper` (observer) by `constants.tg_seconds` to get seconds. HZ-001 also reports `flash.observer_delay_seconds`.
+## Rust end to end
 
-**Echoes** starts its clock at emission; the fixed HZ-001 exercise starts at arrival A. In Echoes the source sweeps from 145° to 179.9° around the hole. Each path is computed from the turning-point solution, not drawn as a spline. Rotating the map changes only the projection. At fixed geometry, doubling the mass doubles the delay in seconds. The two paths lie in one equatorial plane; the 3D coordinate map is not the view through a telescope.
+The same [optics crate](crates/optics) compiles for the CPU and the GPU. You can follow a ray from the [Rust shader entry point](gpu/shader/src/lib.rs) into [the transfer kernel](crates/optics/src/transfer.rs) and compare it with a separate [18th-order Taylor integrator](crates/physics/src/ray/integrator.rs) in the Lab.
 
-```sh
-cargo run --locked --release -p horizon-cli -- flash --mass 4000000
-```
+| Layer | What runs there |
+|---|---|
+| [Physics](crates/physics) · [Reference](crates/reference) | Kerr null geodesics, observer frames, orbital motion, clock rates and independent multiprecision checks. |
+| [Optics](crates/optics/src) · [Rust-GPU](gpu/shader/src) | Shared ray transfer, plasma, star atlas, frequency shifts and display passes. The [shader compiler](gpu/compiler/src/main.rs) generates WGSL and validates it with Naga. |
+| [Web](crates/web/src) | Rust, Leptos, `web-sys` and `wgpu` for controls, input, rendering, experiments, plots and local exports. |
+| [TITAN](crates/titan/src) · [Scene](crates/scene/src) | Native `winit` windows, Vulkan through `wgpu`, headless capture and portable camera keyframes. |
+| [CLI](crates/cli/src) | Parallel offline rendering, OpenEXR and PNG output, CSV diagnostics, benchmarks and radio workflows. |
+| [Radio](crates/radio/src) · [Burn](tools/oracle) | Array synthesis, Fourier sampling, CLEAN, Bayesian inference and optional neural initialization. |
 
-The CLI compares the [flash solver](crates/physics/src/flash.rs) with an [independent 192-bit reference calculation](crates/reference/src/lib.rs) using Carlson symmetric elliptic integrals. It reports `observer_delay_seconds`, `absolute_error_tg` and `validated`. Validation requires agreement within 10⁻⁶ gravitational time units, the analytic delay bounds and the expected frequency ratio √5/2.
+The web page uses HTML and CSS. Trunk and `wasm-bindgen` generate the JavaScript loader and bindings. **There is no hand-written JavaScript application or separate shader language to maintain.** Even the [star catalog baker](tools/sky), [EHT packer](tools/eht.rs) and [browser smoke test](tools/smoke) are Rust.
 
-### Trace, render and compare
+### What the rendered light means
 
-```sh
-cargo run --release -p horizon-cli -- ray --spin 0.9 --inclination 75 --u -0.4 --v 0.1 -o path.csv
-cargo run --release -p horizon-cli -- render --precision f32 --disk volume --thickness 0.065 --opacity 1 --roll 12 --width 1920 --height 1080 --samples 4 -o scene.png
-cargo run --release -p horizon-cli -- render --precision f64 --width 128 --height 72 --disk thin -o reference.exr
-cargo run --release -p horizon-cli -- benchmark --width 64 --height 36 --frames 4 --sweep 12
-```
+**Cinematic** integrates emission and absorption through a finite-height plasma. A ray can graze the disk without crossing the midplane. [The volume model](crates/optics/src/lumen.rs) samples the evolving gas at the time the light passed through it, using prescribed circular motion and three broad thermal bands. The background combines catalog stars and a procedural sky.
 
-CLI camera angles are in degrees; ray samples use radians. Distances use `r_g = GM/c²` and times use `t_g = GM/c³` unless labeled in seconds. The native benchmark compares `f32` rendering budgets against the same rays traced in `f64`.
+**Scientific** uses a Novikov–Thorne surface flux with zero torque at the innermost stable circular orbit, multiplied by `g⁴` for bolometric brightness. It treats Volume as an opaque plane and ignores the plasma controls. Neither visual profile is calibrated to a particular astronomical source.
 
-## What the image measures
+The interactive `f32` kernel retains at most two disk crossings. Lab follows a ray adaptively in `f64` using Mino time. Near the shadow boundary, a small numerical difference can change the winding count or final fate. An unresolved ray is not evidence of capture. For the underlying distinction, see [Gralla, Holz & Wald on shadows and photon rings](https://arxiv.org/abs/1906.00873).
 
-The [Rust ray tracer](crates/physics/src/ray.rs) follows null geodesics backward from a finite observer in Kerr spacetime. Lab uses adaptive `f64` integration in Mino time. The [interactive renderer](crates/optics/src/transfer.rs) uses bounded `f32` integration and retains at most two disk crossings. Near the shadow boundary, a small numerical difference can change the number of turns or the inferred fate. An unresolved ray is not evidence of capture.
+## Verification and deployment
 
-**Volume** integrates emission and absorption through a finite-height plasma along the curved ray, including paths that graze the disk without crossing its midplane. It uses prescribed circular motion, retarded turbulent structure and a frequency-shifted thermal spectrum sampled in three broad bands. The controls change the extinction multiplier and the scale height relative to radius. The native `f64` option traces a separate high-precision orbit and evaluates the same single-precision material along it. Surface-only crossing errors do not apply to volume benchmarks; compare ray fates and radiance instead.
-
-The volume envelope uses 13 radial snapshots adapted from [Salas et al. (2025), MAD2TC_R0_27m20](https://doi.org/10.5281/zenodo.14793884) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [paper](https://doi.org/10.1093/mnras/staf240)). Density, H/r, electron temperature and magnetic energy are normalized against 512 late-time samples and limited in amplitude. One interpolated envelope is used per frame over the 120 gravitational time units of playback. These are radial diagnostics, not full 3D fluid dumps. Local filaments and color are modeled; the browser does not solve GRMHD.
-
-**Scientific** uses the dimensionless Novikov–Thorne surface flux (Page–Thorne solution with zero torque at the ISCO), multiplied by `g⁴` for bolometric brightness, where `g` is observed frequency divided by emitted frequency. It treats Volume as an opaque plane and ignores the plasma controls. Neither profile is calibrated to a real source.
-
-In **Cinematic**, the cold outer disk fades to let the sky show through, but only along rays that escape. This is part of the scene, not a screen effect. In **Scientific**, an opaque disk still blocks the sky at the first crossing, even where the disk emits little light.
-
-The sky combines projected catalog stars with a procedural background in **Cinematic**. It is not a reconstruction of a particular black hole’s surroundings. For background, see [Gralla, Holz & Wald on shadows and photon rings](https://arxiv.org/abs/1906.00873).
-
-## Tests and browser smoke check
+[GitHub Actions](https://github.com/l0rdbarcsacs/horizon/actions/workflows/ci.yml) checks formatting, native and WASM Clippy, the workspace tests, the reference flash, a synthetic observation and fit, offline EXR output and the packaged web assets.
 
 ```sh
 cargo test --locked --workspace
-cargo build --locked --release -p horizon-web --bin horizon-web --target wasm32-unknown-unknown
+trunk build --release --locked
 ```
 
-With the app served, launch a separate Chromium session in another terminal:
+The [public site](https://horizon.cerberus.cl/) serves a static build on Cloudflare Workers. Publish **all of `dist/`**, including `pkg/`, `static/` and the generated `_headers`. The [Trunk hook](crates/web/examples/headers.rs) marks only the actual fingerprinted files immutable. Serve WASM as `application/wasm`; missing assets must return 404 without immutable caching. See [Trunk.toml](Trunk.toml) and [wrangler.jsonc](wrangler.jsonc).
+
+<details>
+<summary><strong>Exercise the app in a separate Chromium session</strong></summary>
+
+With the app served locally, start Chromium in a second terminal:
 
 ```sh
-chromium --headless --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir="$(mktemp -d)" about:blank
+chromium --headless --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
+  --user-data-dir="$(mktemp -d)" about:blank
 ```
 
-In a third terminal, run the [browser check](tools/smoke/src/main.rs). Keep its tab active for clipboard and timing checks. To check the public deployment, replace only the first URL with `https://horizon.cerberus.cl/`.
+In a third terminal, run the [browser check](tools/smoke/src/main.rs). Keep its tab active for clipboard and timing checks. Replace the first URL with `https://horizon.cerberus.cl/` to check production.
 
 ```sh
-cargo run --locked --manifest-path tools/smoke/Cargo.toml -- http://127.0.0.1:8137/ http://127.0.0.1:9222
+cargo run --locked --manifest-path tools/smoke/Cargo.toml -- \
+  http://127.0.0.1:8137/ http://127.0.0.1:9222
 ```
 
-The check exercises asset loading, playback, ray inspection, experiments, sharing, imaging, a posterior fit and a benchmark. It writes `horizon-smoke.png`.
+The check exercises asset loading, playback, ray inspection, gestures, Echoes, imaging, inference, sharing, a benchmark and missing-asset handling. It writes `horizon-smoke.png`.
 
-## Optional: regenerate bundled assets
+</details>
 
-**Radio data.** Both inputs are bundled. To regenerate the atlas locally and repack the public amplitude data from the pinned EHT release:
+## Data and credits
+
+- **Radio:** [Event Horizon Telescope Collaboration, 2019-D01-01](https://github.com/eventhorizontelescope/2019-D01-01/tree/27ae76aacb9067a83388395c3826012b97aac371), M87* network-calibrated Stokes I amplitudes, 229.0707 GHz. [PDDL](https://github.com/eventhorizontelescope/2019-D01-01/blob/27ae76aacb9067a83388395c3826012b97aac371/LICENSE.txt) · [Calibration paper](https://doi.org/10.3847/2041-8213/ab0c57).
+- **Plasma:** 13 radial snapshots adapted from [Salas et al. (2025), MAD2TC_R0_27m20](https://doi.org/10.5281/zenodo.14793884). Density, scale height, electron temperature and magnetic energy are normalized against 512 late-time samples. These are radial diagnostics, not a live 3D GRMHD simulation. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [Open preprint](https://arxiv.org/abs/2411.09556).
+- **Stars:** [HYG v4.1 by David Nash / Astronexus](https://github.com/astronexus/HYG-Database/tree/main/hyg). The sky baker projects J2000 positions, magnitudes and color indices into a sparse 2,048 × 1,024 HDR atlas, excluding the Sun. [Attribution and CC BY-SA 4.0](static/catalog-LICENSE.txt).
+- **Type:** [Space Grotesk](static/space-LICENSE.txt) and [IBM Plex Mono](static/mono-LICENSE.txt).
+
+<details>
+<summary><strong>Rebuild the radio atlas and public amplitude data</strong></summary>
 
 ```sh
 cargo run --locked --release -p horizon-radio --example bake -- crates/radio/data/kerr.bin
@@ -178,29 +330,35 @@ rustc --edition 2021 -O tools/eht.rs -o target/eht
 target/eht < target/m87.csv > crates/radio/data/m87.csv
 ```
 
-**GPU shaders.** Edit the [Rust shader](gpu/shader/src/lib.rs) and shared [optics](crates/optics/src), not the generated WGSL. The isolated [compiler](gpu/compiler/src/main.rs) uses Rust-GPU and Naga to generate and validate `horizon.wgsl` (rendering, accumulation and display passes) and `transfer.wgsl` (compute) in `crates/web/src/`. Install [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) on `PATH` (`sudo apt install spirv-tools` on Ubuntu or `sudo pacman -S spirv-tools` on Arch), then run:
+</details>
+
+<details>
+<summary><strong>Regenerate GPU shaders, plasma profiles, stars and camera previews</strong></summary>
+
+**Shaders.** Edit the Rust sources under `gpu/shader` and `crates/optics`, not the generated `horizon.wgsl` and `transfer.wgsl`. Install [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) on `PATH` (`sudo apt install spirv-tools` on Ubuntu or `sudo pacman -S spirv-tools` on Arch), then run:
 
 ```sh
 rustup toolchain install nightly-2026-08-15 --profile minimal --component rust-src,rustc-dev,llvm-tools
 cargo +nightly-2026-08-15 run --locked --manifest-path gpu/compiler/Cargo.toml
 ```
 
-**Plasma profiles.** From the [Salas et al. archive](https://doi.org/10.5281/zenodo.14793884), extract `GRMHD/MAD2TC_R0_27m20/PP/postprocess.npz`. Unzip this NPZ into a separate directory. To reproduce the embedded profile table:
+**Plasma.** Extract `GRMHD/MAD2TC_R0_27m20/PP/postprocess.npz` from the [Salas et al. archive](https://doi.org/10.5281/zenodo.14793884). With `postprocess.npz` in the repository root:
 
 ```sh
-rustc --edition=2021 -O tools/plasma.rs -o target/pack-plasma
-packer="$PWD/target/pack-plasma"
-(cd /path/to/unpacked-npz && "$packer") > crates/optics/src/mad.bin
+mkdir -p target/mad-profiles
+unzip -o postprocess.npz -d target/mad-profiles
+rustc --edition 2021 -O tools/plasma.rs -o target/pack-plasma
+(cd target/mad-profiles && ../pack-plasma) > crates/optics/src/mad.bin
 ```
 
-**Star atlas.** The [sky baker](tools/sky/src/main.rs) projects [HYG v4.1](https://github.com/astronexus/HYG-Database/tree/main/hyg) J2000 positions, apparent magnitudes and color indices into a 2048 × 1024 HDR atlas, excluding the Sun. It stores the atlas as a compressed sparse pack in `stars.bin`. The catalog and adapted atlas are [CC BY-SA 4.0](static/catalog-LICENSE.txt).
+**Stars.** The catalog is only required to regenerate `stars.bin`.
 
 ```sh
-curl -fL https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv -o hygdata_v41.csv
-cargo run --locked --release --manifest-path tools/sky/Cargo.toml -- hygdata_v41.csv crates/optics/src/stars.bin
+curl -fL https://raw.githubusercontent.com/astronexus/HYG-Database/main/hyg/CURRENT/hygdata_v41.csv -o target/hygdata_v41.csv
+cargo run --locked --release --manifest-path tools/sky/Cargo.toml -- target/hygdata_v41.csv crates/optics/src/stars.bin
 ```
 
-**Camera previews.** Render each **Views** preset with the Rust CLI and convert its PNG to WebP with ImageMagick. The default camera is **First light**.
+**Camera previews.** Render all four presets with the CLI and convert to WebP with ImageMagick.
 
 ```sh
 render_view() {
@@ -215,4 +373,6 @@ render_view kerr --width 800 --height 500 --spin 0.96 --radius 18 --inclination 
 render_view rim --width 800 --height 500 --spin 0 --radius 34 --inclination 87 --fov 34
 ```
 
-Trunk embeds both shaders and `crates/optics/src/stars.bin` in the generated Wasm binary. After regenerating assets, rebuild with `trunk build --release --locked` and deploy the new `dist/` together.
+Rebuild with `trunk build --release --locked` after regenerating embedded assets.
+
+</details>
