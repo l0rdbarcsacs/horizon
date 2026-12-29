@@ -775,3 +775,185 @@ body.focus-view #stage { height: 100%; }
   right: calc(var(--safe-right) + var(--pad));
   padding-inline: 12px;
 }
+
+/* The rail and mobile sheet share the same native controls. */
+#panel .instrument-quality {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-block: 14px;
+}
+#panel .instrument-quality .icon { color: var(--accent); }
+#panel .instrument-quality .field {
+  display: grid;
+  grid-template-columns: minmax(4em, 1fr) minmax(7.25em, 55%);
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink);
+}
+#panel .instrument-quality select {
+  margin: 0;
+  font-weight: 500;
+  border-bottom-color: var(--accent);
+}
+#panel .metric-line,
+#panel .mass-control > summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+#panel .metric-line h2 { margin: 0; }
+#panel .metric-line output,
+#panel .mass-control output {
+  font: .8125rem/1.45 var(--mono);
+  color: var(--ink);
+  margin-inline-start: auto;
+}
+#panel .mass-control > summary { list-style: none; font-size: .8125rem; }
+#panel .mass-control > summary::-webkit-details-marker { display: none; }
+#panel .mass-control > summary > span::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 1.5px 1.5px 0 0;
+  margin: 0 10px 2px 1px;
+  transform: rotate(45deg);
+}
+#panel .mass-control[open] > summary > span::before { transform: translateY(-2px) rotate(135deg); }
+#panel .instrument-space sub { font-size: .8em; line-height: 0; }
+
+/* One tick per tenth of the slider's travel, inset by the thumb radius. */
+#panel .instrument-dial { row-gap: 0; }
+#panel .dial-track {
+  --grip: 10px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex-basis: 100%;
+  min-width: 0;
+  align-items: center;
+}
+#panel .dial-track > * { grid-area: 1 / 1; }
+#panel .dial-track svg {
+  width: calc(100% - var(--grip));
+  height: 6px;
+  justify-self: center;
+  transform: translateY(5px);
+  overflow: visible;
+  pointer-events: none;
+  stroke: var(--control);
+}
+#panel .dial-track path { vector-effect: non-scaling-stroke; }
+#panel .dial-track input {
+  --thumb-w: var(--grip);
+  --thumb-h: 16px;
+  --thumb-r: 2px;
+  position: relative;
+  width: 100%;
+}
+#panel .dial-track:focus-within svg { stroke: var(--muted); }
+
+/* Chart units are fixed in its viewBox. Both sections have a radius of 75
+   units. The grid key uses exactly the same 25-unit pitch at every width. */
+#panel .orbit-map {
+  margin: 12px 0;
+  padding: 10px 0 9px;
+  border-radius: var(--corner);
+  background: var(--ground);
+  color: var(--muted);
+  font-size: .75rem;
+}
+#panel .orbit-scale,
+#panel .orbit-view,
+#panel .orbit-angles {
+  display: flex;
+  justify-content: space-between;
+  width: min(100%, 310px);
+  margin-inline: auto;
+}
+#panel .orbit-scale { align-items: center; }
+#panel .orbit-scale > :last-child { margin-inline: 6px 10px; }
+#panel .orbit-scale svg {
+  width: calc(100% * 25 / 280);
+  height: 8px;
+  overflow: visible;
+  stroke: currentColor;
+}
+#panel .orbit-key {
+  display: inline-flex;
+  margin-inline: 10px auto;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+}
+#panel .orbit-key::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  background: var(--accent);
+  padding: 1.5px;
+  background-clip: content-box;
+}
+#panel .orbit-view {
+  display: block;
+  margin-block: 4px;
+  fill: none;
+  stroke: var(--muted);
+}
+#panel .orbit-view text { stroke: none; fill: currentColor; font: 13px var(--mono); }
+#panel .orbit-grid { stroke: var(--control); }
+#panel .orbit-horizon { stroke: var(--ink); fill: var(--raised); stroke-width: 1.3; }
+#panel .orbit-photon { stroke: var(--accent); fill: none; stroke-width: 1.3; }
+#panel .orbit-isco { stroke: var(--secondary); fill: none; stroke-dasharray: 3 2; }
+#panel .orbit-vector { stroke: var(--accent); stroke-width: 1.6; }
+#panel .orbit-drop { stroke-dasharray: 2 2; }
+#panel .orbit-angles { gap: 2px; padding-inline: 10px; }
+#panel .orbit-angles span { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
+#panel .orbit-angles span:last-child { justify-content: end; }
+#panel .orbit-angles output {
+  font-family: var(--mono);
+  min-width: 6ch;
+  text-align: right;
+  color: var(--accent);
+  white-space: nowrap;
+}
+#panel #hz-plan-angle { min-width: 7ch; }
+#panel .orbit-map figcaption { margin-top: 5px; text-align: center; }
+#panel .orbit-radii {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: .75rem;
+}
+#panel .orbit-radii dt {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--secondary);
+}
+#panel .orbit-radii svg { width: 16px; height: 12px; }
+#panel .orbit-radii dd {
+  margin-top: 3px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+#panel .orbit-radii output { color: var(--ink); font-size: .875rem; }
+
+@media (any-pointer: coarse), (max-width: 960px) {
+  #panel .dial-track { --grip: 15px; }
+  #panel .dial-track input { --thumb-h: 20px; }
+}
+@media (max-height: 800px), (max-width: 960px) {
+  #panel .instrument-quality { padding-block: 10px; }
+  #panel .orbit-map { margin-block: 8px; }
+  #panel .instrument-space { padding-block: 12px; }
+}
