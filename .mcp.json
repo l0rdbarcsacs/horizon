@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "lean": {
+      "type": "stdio",
+      "command": "lean-lsp-mcp",
+      "args": ["--lean-project-path", "formal"],
+      "env": {
+        "LEAN_NUM_THREADS": "3",
+        "LEAN_LOG_LEVEL": "WARNING",
+        "LEAN_MCP_DISABLED_TOOLS": "lean_leansearch,lean_leanfinder,lean_loogle,lean_hammer_premise,lean_state_search"
+      }
+    }
+  }
+}

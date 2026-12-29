@@ -312,6 +312,41 @@ The check exercises asset loading, playback, ray inspection, gestures, Echoes, i
 
 </details>
 
+### Lean 4 verification
+
+Rust runs the simulator. The proofs in [`formal/Horizon`](formal/Horizon) cover selected formulas and invariants over exact real numbers and integers under stated assumptions. Separately, [`formal/Checks`](formal/Checks) compares decimal values from live Rust runs. Neither verifies the compiled Rust code, IEEE 754 arithmetic, shaders or GPU execution, the UI, the full ray integrator or inference from real observations.
+
+| [Guided experiments](crates/web/src/experiments.rs) and other models | Lean modules |
+|---|---|
+| HZ-001 · Flash delay and conversion to seconds | [Units](formal/Horizon/Units.lean) · [Echoes](formal/Horizon/Echoes.lean) |
+| HZ-002, HZ-009, HZ-010 · Time dilation, free fall and tides | [Clocks](formal/Horizon/Clocks.lean) |
+| HZ-003, HZ-004, HZ-005, HZ-014 · Deflection, photon sphere, capture threshold and subring offsets | [Schwarzschild](formal/Horizon/Schwarzschild.lean) |
+| HZ-006, HZ-011 · Spectral shift, disk crossings and opacity | [Light](formal/Horizon/Light.lean) |
+| HZ-007, HZ-013 · Frame dragging, horizon and photon orbits | [Kerr](formal/Horizon/Kerr.lean) |
+| HZ-008, HZ-012 · ISCO and periapsis precession | [Orbits](formal/Horizon/Orbits.lean) |
+| HZ-015 · Aberration and camera triad | [Camera](formal/Horizon/Camera.lean) |
+| HZ-006, HZ-007, HZ-011 · Cubic interpolation within one Runge–Kutta–Nyström (RKN) ray step | [Integrator](formal/Horizon/Integrator.lean) |
+| Scene interpolation and pixel sampling | [Scene](formal/Horizon/Scene.lean) · [Raster](formal/Horizon/Raster.lean) |
+| Radio baselines, imaging and model fitting | [Array](formal/Horizon/Array.lean) · [Imaging](formal/Horizon/Imaging.lean) · [Oracle](formal/Horizon/Oracle.lean) |
+| Radio atlas: cubic interpolation and index bounds for the 4 × 4 sample grid | [Atlas](formal/Horizon/Atlas.lean) |
+
+On Linux, install [elan](https://github.com/leanprover/elan), `jq`, Bubblewrap (`bwrap`) and the [Rust prerequisites](#run-locally). The [Lean toolchain](formal/lean-toolchain) and [Mathlib](formal/lakefile.toml) are pinned to v4.37.1. From the repository root:
+
+```sh
+(cd formal && lake exe cache get Horizon)
+bash formal/check.sh
+```
+
+The [script](formal/check.sh) builds with warnings as errors, runs `leanchecker`, then explicitly exports the theorems and their dependencies for audit with `lake check --from-export`. It also runs the Rust `flash`, `tables` and radio checks.
+
+**Optional camera export check.** [CheckWeb.lean](formal/CheckWeb.lean) checks camera snapshots from all 15 guided experiments separately from CI. Open [experiment 1](https://horizon.cerberus.cl/?mode=experiments&experiment=1&playing=0&u=0&v=0), choose **Export → JSON** and save the file as `1.json`. Change only the `experiment` number in the URL and repeat for 2–15, saving `2.json` through `15.json` in the same directory. After the build, run this from `formal/`, replacing `/path/to/scenes` with that directory:
+
+```sh
+lake env lean --run CheckWeb.lean /path/to/scenes
+```
+
+**Optional local tooling.** Run `uv tool install lean-lsp-mcp==0.33.0` and launch a compatible MCP client from the repository root. [`.mcp.json`](.mcp.json) starts the local Lean server over stdio for `formal/`. CI requires neither MCP nor the agent skills from [leanprover/skills](https://github.com/leanprover/skills) (`lean-proof`, `lean-mwe`, `mathlib-review`) and [cameronfreer/lean4-skills](https://github.com/cameronfreer/lean4-skills) (`lean4`).
+
 ## Data and credits
 
 - **Radio:** [Event Horizon Telescope Collaboration, 2019-D01-01](https://github.com/eventhorizontelescope/2019-D01-01/tree/27ae76aacb9067a83388395c3826012b97aac371), M87* network-calibrated Stokes I amplitudes, 229.0707 GHz. [PDDL](https://github.com/eventhorizontelescope/2019-D01-01/blob/27ae76aacb9067a83388395c3826012b97aac371/LICENSE.txt) · [Calibration paper](https://doi.org/10.3847/2041-8213/ab0c57).
