@@ -503,6 +503,50 @@ impl Tab {
         self.click("#reset")
     }
 
+    fn drag_then_tap(&mut self, arrival: f64) -> Result<()> {
+        // Chrome can suppress the first click after a fast touch drag if the
+        // browser, rather than the map, owns the gesture.
+        self.call(
+            "Emulation.setTouchEmulationEnabled",
+            json!({"enabled":true}),
+        )?;
+        let [x, y, right, bottom] = self.bounds("#sky")?;
+        let [l, t, r, b] = self.bounds("#echo-jump-a")?;
+        let before = self.markup("#echo-track-a")?;
+        let mid = (x + right) / 2.;
+        let row = (y + bottom) / 2.;
+        for (kind, x, y) in [
+            ("touchStart", mid, row),
+            ("touchMove", mid + 40., row + 10.),
+            ("touchMove", mid + 90., row + 20.),
+            ("touchEnd", 0., 0.),
+            ("touchStart", (l + r) / 2., (t + b) / 2.),
+            ("touchEnd", 0., 0.),
+        ] {
+            let points = if kind == "touchEnd" {
+                json!([])
+            } else {
+                json!([{"x":x,"y":y,"id":1}])
+            };
+            self.call(
+                "Input.dispatchTouchEvent",
+                json!({"type":kind, "touchPoints":points}),
+            )?;
+        }
+        self.until(
+            "touch drag rotates the map and the next tap seeks to A",
+            |tab| {
+                Ok(tab.markup("#echo-track-a")? != before
+                    && (tab.reading("#proper", "s")? - arrival).abs() < 0.01)
+            },
+        )?;
+        self.call(
+            "Emulation.setTouchEmulationEnabled",
+            json!({"enabled":false}),
+        )?;
+        Ok(())
+    }
+
     fn echoes(&mut self) -> Result<()> {
         self.mode("echoes")?;
         self.expect_panel(false)?;
@@ -562,6 +606,8 @@ impl Tab {
             Ok((tab.reading("#proper", "s")? - a - 33.72).abs() < 0.015)
         })?;
         self.click("#echo-stage [data-key=echo_view][data-value='0']")?;
+        self.wait_for("#echo-map")?;
+        self.drag_then_tap(a)?;
         self.panel(true)?;
         self.click("#panel input[data-key=separation]")?;
         self.key("Home", 36)?;

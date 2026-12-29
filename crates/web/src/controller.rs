@@ -1211,6 +1211,13 @@ pub fn start() {
         app.rebuild(true);
         app.mode_sheet();
         listen(&app.stage, &["wheel"], wheel);
+        // Pointer events already handle canvas taps, drags and pinch. Letting
+        // the browser start a fling can swallow the next native button tap.
+        listen(&app.stage, &["touchstart"], |event| {
+            if event.cancelable() && target(&event).is_some_and(|el| el.id() == "sky") {
+                event.prevent_default();
+            }
+        });
         listen(
             &app.stage,
             &[
