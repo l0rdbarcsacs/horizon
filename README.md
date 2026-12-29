@@ -51,7 +51,7 @@ trunk serve --release --locked
 
 Open [127.0.0.1:8137](http://127.0.0.1:8137/). Append `?engine=webgl2` to skip WebGPU or `?engine=cpu` to try software rendering. Use localhost or HTTPS for WebGPU and clipboard access.
 
-For a static release, run `trunk build --release --locked`. Trunk compiles the `horizon-web` binary to WebAssembly and generates the browser glue. Publish **all of `dist/`**, including the hashed `.wasm` binary, assets and `_headers`. Serve Wasm as `application/wasm`; missing assets must return 404, not the HTML shell. [Wrangler configuration](wrangler.jsonc) targets `horizon.cerberus.cl`.
+For a static release, run `trunk build --release --locked`. Trunk compiles the `horizon-web` binary to WebAssembly and generates the browser glue. Publish **all of `dist/`**, including `pkg/`, `static/` and the generated `_headers`. Only the fingerprinted files present in `pkg/` receive immutable caching. Serve Wasm as `application/wasm`; missing assets must return 404 without immutable caching, not the HTML shell. [Wrangler configuration](wrangler.jsonc) targets `horizon.cerberus.cl`.
 
 ## TITAN: native Vulkan
 

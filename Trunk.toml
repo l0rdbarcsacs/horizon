@@ -20,12 +20,8 @@ Cross-Origin-Resource-Policy = "same-origin"
 [tools]
 wasm_bindgen = "0.2.130"
 
-# Workers reads _headers only at the root of the finished asset bundle.
+# Publish the root header policy with exact paths for this build's fingerprints.
 [[hooks]]
 stage = "post_build"
-command = "sh"
-command_arguments = ["-c", 'mv "$TRUNK_STAGING_DIR/static/_headers" "$TRUNK_STAGING_DIR/_headers"']
-
-[hooks.windows]
-command = "cmd"
-command_arguments = ["/C", 'move /Y "%TRUNK_STAGING_DIR%\static\_headers" "%TRUNK_STAGING_DIR%\_headers"']
+command = "cargo"
+command_arguments = ["run", "--quiet", "--locked", "-p", "horizon-web", "--example", "headers"]

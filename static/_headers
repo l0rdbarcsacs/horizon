@@ -6,17 +6,7 @@
   Referrer-Policy: no-referrer
   Content-Security-Policy: base-uri 'self'; object-src 'none'; frame-ancestors 'none'
 
-# Trunk fingerprints the binary and its loader together. Revalidate the HTML shell.
-/*.wasm
-  Content-Type: application/wasm
-  Cache-Control: public, max-age=31536000, immutable
-
-/horizon-web-*.js
-  Cache-Control: public, max-age=31536000, immutable
-
-/style-*.css
-  Cache-Control: public, max-age=31536000, immutable
-
+# Revalidate the shell. The Trunk hook appends exact, immutable asset paths.
 /
   Cache-Control: no-cache
 

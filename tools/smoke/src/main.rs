@@ -789,6 +789,16 @@ impl Tab {
             probe["resource"]["httpStatusCode"].as_f64() == Some(404.0),
             "{missing} must return HTTP 404 (no SPA fallback): {probe}"
         );
+        if let Some(headers) = probe["resource"]["headers"].as_object() {
+            for (name, value) in headers {
+                if name.eq_ignore_ascii_case("cache-control") {
+                    ensure!(
+                        !value.as_str().unwrap_or_default().contains("immutable"),
+                        "{missing} must not cache a missing release asset as immutable"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

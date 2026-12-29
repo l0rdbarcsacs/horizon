@@ -84,11 +84,13 @@ jobs:
       - name: Smoke check the static distribution
         run: |
           test -s dist/index.html
-          cmp static/_headers dist/_headers
-          for asset in dist/*.wasm dist/*.js dist/*.css; do
+          cmp -n "$(wc -c < static/_headers)" static/_headers dist/_headers
+          for asset in dist/pkg/*.wasm dist/pkg/*.js dist/pkg/*.css; do
             test -s "$asset"
-            grep -Fq "${asset##*/}" dist/index.html
+            grep -Fq "${asset#dist/}" dist/index.html
+            grep -Fxq "${asset#dist}" dist/_headers
           done
+          awk 'substr($0,1,1) == "/" {path=$0} $1 == "Cache-Control:" && /immutable/ && index(path,"*") {exit 1}' dist/_headers
 
       - uses: actions/upload-artifact@v6
         with:
