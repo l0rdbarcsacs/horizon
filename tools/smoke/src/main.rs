@@ -13,6 +13,7 @@ use tungstenite::{http::Uri, Message, WebSocket};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
 const SHOT: &str = "horizon-smoke.png";
+const VIEWPORT: [u32; 2] = [1440, 900];
 
 // Coarse red-channel means track the shape of the disk without pinning
 // individual stars, animated emission or the renderer's sampling grid.
@@ -212,15 +213,50 @@ impl Tab {
         }
     }
 
-    fn bounds(&mut self, selector: &str) -> Result<[f64; 4]> {
+    fn reading(&mut self, selector: &str, unit: &str) -> Result<f64> {
+        // Read text nodes, not numbers from classes, attributes or SVG paths.
+        fn collect(node: &Value, text: &mut String) {
+            if node["nodeType"] == 3 {
+                text.push_str(node["nodeValue"].as_str().unwrap_or_default());
+            } else if let Some(children) = node["children"].as_array() {
+                for child in children {
+                    collect(child, text);
+                }
+            }
+        }
         let node = self.find(selector)?;
         ensure!(node != 0, "missing {selector}");
-        self.call("DOM.scrollIntoViewIfNeeded", json!({"nodeId": node}))?;
+        let result = self.call("DOM.describeNode", json!({"nodeId": node, "depth": -1}))?;
+        let mut text = String::new();
+        collect(&result["node"], &mut text);
+        let value = text.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let end = value
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(value.len());
+        ensure!(
+            value[end..].trim_start().starts_with(unit),
+            "expected {unit} in {selector}: {text}"
+        );
+        value[..end]
+            .parse()
+            .with_context(|| format!("invalid {selector}: {text}"))
+    }
+
+    fn box_model(&mut self, selector: &str, scroll: bool) -> Result<[f64; 4]> {
+        let node = self.find(selector)?;
+        ensure!(node != 0, "missing {selector}");
+        if scroll {
+            self.call("DOM.scrollIntoViewIfNeeded", json!({"nodeId": node}))?;
+        }
         let mut model = self
             .call("DOM.getBoxModel", json!({"nodeId": node}))
             .with_context(|| format!("cannot locate visible {selector}"))?;
         let quad: [f64; 8] = serde_json::from_value(model["model"]["content"].take())?;
         Ok([quad[0], quad[1], quad[4], quad[5]])
+    }
+
+    fn bounds(&mut self, selector: &str) -> Result<[f64; 4]> {
+        self.box_model(selector, true)
     }
 
     fn click(&mut self, selector: &str) -> Result<()> {
@@ -276,11 +312,46 @@ impl Tab {
         self.wait_for(&format!("body[data-mode={mode}]"))
     }
 
+    fn expect_panel(&mut self, open: bool) -> Result<()> {
+        self.wait_for(&format!("#panel-toggle[aria-expanded='{open}']"))?;
+        if open {
+            self.wait_for("body.panel-open")?;
+            self.bounds("#panel")?;
+        } else {
+            self.wait_for("body:not(.panel-open)")?;
+            self.until("collapsed controls leave no empty sidebar", |tab| {
+                let [left, _, right, _] = tab.box_model("#sky", false)?;
+                Ok(right - left >= f64::from(VIEWPORT[0]) * 0.95)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn panel(&mut self, open: bool) -> Result<()> {
+        if self.find(&format!("#panel-toggle[aria-expanded='{open}']"))? == 0 {
+            self.click("#panel-toggle")?;
+        }
+        self.expect_panel(open)
+    }
+
+    fn capture(&mut self, params: Value) -> Result<(Vec<u8>, png::OutputInfo, Vec<u8>)> {
+        let shot = self.call("Page.captureScreenshot", params)?;
+        let bytes = STANDARD.decode(shot["data"].as_str().context("missing screenshot")?)?;
+        let mut reader = png::Decoder::new(bytes.as_slice()).read_info()?;
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let frame = reader.next_frame(&mut pixels)?;
+        ensure!(
+            matches!(frame.color_type, png::ColorType::Rgb | png::ColorType::Rgba),
+            "unexpected screenshot format"
+        );
+        Ok((bytes, frame, pixels))
+    }
+
     fn screenshot(
         &mut self,
         label: &str,
         save: bool,
-        accept: impl Fn(&Disk) -> bool,
+        accept: impl Fn(&Disk, bool) -> bool,
     ) -> Result<Disk> {
         self.renderer()?;
         let [x, y, right, bottom] = self.bounds("canvas#sky")?;
@@ -304,16 +375,10 @@ impl Tab {
         // A scene can change in the panel before the first GPU frame or CPU
         // preview arrives. Wait for pixels, not a fixed delay or frame count.
         self.until(label, |tab| {
-            let shot = tab.call("Page.captureScreenshot", params.clone())?;
-            let bytes = STANDARD.decode(shot["data"].as_str().context("missing screenshot")?)?;
-            let mut reader = png::Decoder::new(bytes.as_slice()).read_info()?;
-            let mut pixels = vec![0; reader.output_buffer_size()];
-            let frame = reader.next_frame(&mut pixels)?;
+            let (bytes, frame, pixels) = tab.capture(params.clone())?;
             ensure!(
-                matches!(frame.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
-                    && left + width <= frame.width as usize
-                    && top + height <= frame.height as usize,
-                "unexpected screenshot format or bounds"
+                left + width <= frame.width as usize && top + height <= frame.height as usize,
+                "unexpected screenshot bounds"
             );
             let stride = frame.color_type.samples();
             let (mut dark, mut lit) = (0usize, 0usize);
@@ -330,13 +395,11 @@ impl Tab {
                 }
             }
             let total = width * height;
-            if dark <= total / 20 || lit <= total / 500 {
-                return Ok(false);
-            }
+            let illuminated = dark > total / 20 && lit > total / 500;
             for mean in disk.iter_mut().flatten() {
                 *mean /= (cell_w * cell_h) as u32;
             }
-            if !accept(&disk) {
+            if !accept(&disk, illuminated) {
                 return Ok(false);
             }
             if save {
@@ -354,6 +417,7 @@ impl Tab {
             "#views-dialog [data-action=scene][data-value={value}]"
         ))?;
         self.wait_for("#views-dialog:not([open])")?;
+        self.panel(true)?;
         self.wait_for(
             "body[data-mode=flight] #panel select[data-key=quality] option[value='2']:checked",
         )?;
@@ -362,7 +426,8 @@ impl Tab {
             reading.contains(metric),
             "{value}: expected {metric}, got {reading}"
         );
-        Ok(())
+        // Compare all three rendered scenes at the same aspect ratio.
+        self.panel(false)
     }
 
     fn focus_view(&mut self) -> Result<()> {
@@ -371,10 +436,11 @@ impl Tab {
         self.wait_for("body.focus-view")?;
         self.until("immersive sky expands", |tab| {
             let [x, y, right, bottom] = tab.bounds("#sky")?;
-            Ok(right - x > normal[2] - normal[0] && bottom - y > normal[3] - normal[1])
+            Ok(right - x >= normal[2] - normal[0] - 1.0 && bottom - y > normal[3] - normal[1])
         })?;
         self.key("Escape", 27)?;
         self.wait_for("body:not(.focus-view)")?;
+        self.expect_panel(false)?;
         self.until("Escape restores the sky viewport", |tab| {
             Ok(tab
                 .bounds("#sky")?
@@ -384,8 +450,134 @@ impl Tab {
         })
     }
 
+    fn volume(&mut self) -> Result<()> {
+        if self.find("body.paused")? == 0 {
+            self.click("#play")?;
+            self.wait_for("body.paused")?;
+        }
+        self.panel(true)?;
+        self.wait_for("#panel select[data-key=disk] option[value='3']:checked")?;
+        self.bounds("#panel input[data-key=thickness]")?;
+        let volume = self.screenshot("plasma visible with controls open", false, |_, lit| lit)?;
+        let brightness = |disk: &Disk| disk.iter().flatten().sum::<u32>();
+        let baseline = brightness(&volume);
+        self.click("#panel input[data-key=opacity]")?;
+        self.key("Home", 36)?;
+        self.screenshot("zero opacity removes plasma emission", false, |disk, _| {
+            brightness(disk) * 2 < baseline
+        })?;
+        self.key("End", 35)?;
+        self.screenshot("raising opacity restores plasma", false, |disk, lit| {
+            lit && brightness(disk) * 2 >= baseline
+        })?;
+        self.panel(false)
+    }
+
+    fn free_flight(&mut self) -> Result<()> {
+        self.click("#stage [data-key=free][data-value='1']")?;
+        self.wait_for("body.free-flight.paused")?;
+        self.tab_to("#sky")?;
+        let clock = self.markup("#clock")?;
+        // A held key must drive real camera updates even with time stopped.
+        for (key, instrument) in [("w", "#readout"), ("q", "#attitude")] {
+            let before = self.markup(instrument)?;
+            let code = format!("Key{}", key.to_ascii_uppercase());
+            self.call(
+                "Input.dispatchKeyEvent",
+                json!({"type":"rawKeyDown", "key":key, "code":code}),
+            )?;
+            self.until(&format!("free flight {key} changes {instrument}"), |tab| {
+                Ok(tab.markup(instrument)? != before)
+            })?;
+            self.call(
+                "Input.dispatchKeyEvent",
+                json!({"type":"keyUp", "key":key, "code":code}),
+            )?;
+        }
+        ensure!(
+            self.markup("#clock")? == clock,
+            "navigation advanced paused time"
+        );
+        self.click("#stage [data-key=free][data-value='0']")?;
+        self.wait_for("body:not(.free-flight)")?;
+        self.click("#reset")
+    }
+
+    fn echoes(&mut self) -> Result<()> {
+        self.mode("echoes")?;
+        self.expect_panel(false)?;
+        self.wait_for("body.paused #echo-delay:not(:empty)")?;
+        self.until("initial 33.72 s detector delay is visible", |tab| {
+            if (tab.reading("#echo-delay", "s")? - 33.72).abs() > 0.005 {
+                return Ok(false);
+            }
+            // Check the painted readout without scrolling it into view.
+            let [x, y, right, bottom] = tab.box_model("#echo-delay", false)?;
+            ensure!(
+                x >= 0.0
+                    && y >= 0.0
+                    && right <= f64::from(VIEWPORT[0])
+                    && bottom <= f64::from(VIEWPORT[1])
+                    && right > x
+                    && bottom > y,
+                "echo delay is clipped or empty"
+            );
+            let (_, frame, pixels) = tab.capture(json!({"format":"png", "fromSurface":true,
+                 "clip":{"x":x, "y":y, "width":right-x, "height":bottom-y, "scale":1}}))?;
+            Ok(pixels
+                .chunks_exact(frame.color_type.samples())
+                .filter(|p| p[0] > 130)
+                .count()
+                > 10)
+        })?;
+        self.until("paused at emission", |tab| {
+            Ok(tab.reading("#clock", "t_g")? == 0.0)
+        })?;
+        self.click("#echo-stage [data-action=emit]")?;
+        self.wait_for("body:not(.paused)")?;
+        self.until("flash starts in flight", |tab| {
+            Ok(tab.reading("#clock", "t_g")? > 0.0)
+        })?;
+        self.click("#timeline")?;
+        self.wait_for("body.paused")?;
+        self.until("two paths separate in flight", |tab| {
+            let [ax, ay, _, _] = tab.box_model("#echo-a", false)?;
+            let [bx, by, _, _] = tab.box_model("#echo-b", false)?;
+            Ok((ax - bx).hypot(ay - by) > 20.0)
+        })?;
+        let mid = self.reading("#proper", "s")?;
+        self.click("#echo-stage [data-key=time][aria-label*='Arrival A' i]")?;
+        self.until("first arrival advances detector time", |tab| {
+            Ok(tab.reading("#proper", "s")? > mid)
+        })?;
+        let a = self.reading("#proper", "s")?;
+        let map = self.screenshot("echo map", false, |_, _| true)?;
+        self.click("#echo-stage [data-key=echo_view][data-value='1']")?;
+        self.screenshot("observer sky replaces the path map", false, |sky, _| {
+            distance(sky, &map) > 0
+        })?;
+        self.click("#echo-stage [data-key=time][aria-label*='Arrival B' i]")?;
+        // Both detector readings are rounded independently to hundredths.
+        self.until("arrival separation matches proper delay", |tab| {
+            Ok((tab.reading("#proper", "s")? - a - 33.72).abs() < 0.015)
+        })?;
+        self.click("#echo-stage [data-key=echo_view][data-value='0']")?;
+        self.panel(true)?;
+        self.click("#panel input[data-key=separation]")?;
+        self.key("Home", 36)?;
+        self.until(
+            "less aligned source increases delay and resets emission",
+            |tab| {
+                Ok(tab.reading("#echo-delay", "s")? > 33.72
+                    && tab.reading("#clock", "t_g")? == 0.0
+                    && tab.find("body.paused")? != 0)
+            },
+        )
+    }
+
     fn benchmark(&mut self) -> Result<()> {
         self.mode("benchmark")?;
+        self.expect_panel(true)?;
         self.click("#panel [data-action=benchmark]")?;
         self.wait_for("#benchmark-live")?;
         self.wait_for("#panel [data-action=benchmark]:enabled")?;
@@ -423,7 +615,7 @@ impl Tab {
         self.call("Runtime.enable", json!({}))?;
         self.call(
             "Emulation.setDeviceMetricsOverride",
-            json!({"width": 1440, "height": 900,
+            json!({"width": VIEWPORT[0], "height": VIEWPORT[1],
             "deviceScaleFactor": 1, "mobile": false}),
         )?;
         let nav = self.call("Page.navigate", json!({"url": base}))?;
@@ -433,7 +625,8 @@ impl Tab {
             tab.document = doc["root"]["nodeId"].as_u64().context("no document")?;
             Ok(tab.html && tab.style && tab.script && tab.wasm.is_some())
         })?;
-        self.wait_for("body[data-mode=flight] #panel [data-key]")?;
+        self.wait_for("body[data-mode=flight]")?;
+        self.expect_panel(false)?;
         self.renderer()?;
         if self.find("body.paused")? != 0 {
             self.click("[data-action=play]")?;
@@ -443,21 +636,23 @@ impl Tab {
         self.until("simulation clock advancing", |tab| {
             Ok(tab.markup("#clock")? != clock)
         })?;
-        let initial = self.screenshot("illuminated disk and shadow", true, |_| true)?;
+        let initial = self.screenshot("illuminated disk and shadow", true, |_, lit| lit)?;
         self.click("[data-action=play]")?;
         self.wait_for("body.paused")?;
         self.click("[data-action=play]")?;
         self.wait_for("body:not(.paused)")?;
         self.mode("flight")?;
+        self.panel(true)?;
         self.tab_to("#panel select[data-key=quality]")?;
         self.key("End", 35)?;
         self.wait_for("#panel select[data-key=quality] option[value='2']:checked")?;
         self.scene("kerr", "Kerr")?;
-        let kerr = self.screenshot("Kerr changes the rendered disk", false, |disk| {
-            distance(disk, &initial) > 5
+        let kerr = self.screenshot("Kerr changes the rendered disk", false, |disk, lit| {
+            lit && distance(disk, &initial) > 5
         })?;
         self.click("#sky")?;
         self.wait_for("body.paused[data-mode=lab]")?;
+        self.expect_panel(true)?;
         // For a*=0.96, the outer horizon is 1 + sqrt(1 - a*²) = 1.28 r_g.
         let horizon = self.markup("#panel #hz-horizon")?;
         ensure!(
@@ -465,13 +660,19 @@ impl Tab {
             "wrong Kerr horizon in Lab: {horizon}"
         );
         self.scene("classic", "Schwarzschild")?;
-        self.screenshot("classic restores the initial disk", false, |disk| {
-            distance(disk, &initial) < distance(disk, &kerr)
+        self.screenshot("classic restores the initial disk", false, |disk, lit| {
+            lit && distance(disk, &initial) < distance(disk, &kerr)
         })?;
         self.focus_view()?;
+        self.volume()?;
+        self.free_flight()?;
         self.mode("cinema")?;
+        self.expect_panel(false)?;
         self.mode("observatory")?;
+        self.expect_panel(true)?;
+        self.echoes()?;
         self.mode("experiments")?;
+        self.expect_panel(true)?;
         self.wait_for("select[data-key=experiment] option[value='1']:checked")?;
         self.wait_for("#panel #hz-status")?;
         // Tab through actual focus order, then use native select navigation.

@@ -18,6 +18,8 @@ struct Frame {
     cam: Camera,
     mass: f64,
     exposure: f32,
+    opacity: f32,
+    thickness: f32,
     reference: f64,
     time: f64,
     proper: f64,
@@ -31,6 +33,8 @@ impl From<&State> for Frame {
             cam: s.cam,
             mass: s.mass,
             exposure: s.exposure,
+            opacity: s.opacity,
+            thickness: s.thickness,
             reference: s.reference_radius,
             time: s.time,
             proper: s.proper,
@@ -166,7 +170,7 @@ fn radius(key: &'static str, name: &'static str, value: f64, minimum: f64) -> Di
 }
 
 impl Frame {
-    fn camera(&self, orbit: bool) -> [Dial; 6] {
+    fn camera(&self, orbit: bool) -> [Dial; 7] {
         let c = self.cam;
         let inner = if orbit {
             isco(c.spin)
@@ -180,6 +184,7 @@ impl Frame {
             angle("azimuth", "Azimuth", c.azimuth, -180.0, 180.0),
             angle("yaw", "Yaw", c.yaw, -180.0, 180.0),
             angle("pitch", "Pitch", c.pitch, -89.0, 89.0),
+            angle("roll", "Roll", c.roll, -180.0, 180.0),
         ]
     }
 
@@ -203,6 +208,27 @@ impl Frame {
             precision: 2,
             unit: "×",
         }
+    }
+
+    fn plasma(&self) -> [Dial; 2] {
+        [
+            Dial {
+                key: "opacity",
+                name: "Plasma density",
+                value: self.opacity.into(),
+                limits: [0.0, 4.0, 0.01],
+                precision: 2,
+                unit: "×",
+            },
+            Dial {
+                key: "thickness",
+                name: "Scale height H/r",
+                value: self.thickness.into(),
+                limits: [0.01, 0.18, 0.001],
+                precision: 3,
+                unit: "",
+            },
+        ]
     }
 
     fn reference(&self) -> Dial {
@@ -510,11 +536,16 @@ fn camera(html: &mut String, s: &State, frame: &Frame) {
             &[("1", "Near pole"), ("45", "45°"), ("90", "Edge-on")],
         );
     }
-    html.push_str("<details><summary>Orientation</summary>");
+    let open = if s.free { " open" } else { "" };
+    write!(html, "<details{open}><summary>Orientation</summary>").unwrap();
     for dial in &controls[3..] {
         dial.write(html);
     }
-    html.push_str("<p class='hint'>Azimuth moves the observer around the spin axis. Yaw and pitch turn the camera in place.</p></details></section>");
+    html.push_str("<p class='hint'>Azimuth moves the observer around the spin axis. Yaw and pitch aim the camera. Roll turns it about the line of sight.</p>");
+    if s.free {
+        html.push_str("<p class='hint'>Free flight moves the camera between local ZAMO frames. Navigation speed does not affect the measured redshift.</p>");
+    }
+    html.push_str("</details></section>");
 }
 
 fn observables(c: &Camera, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>)) {
@@ -580,15 +611,25 @@ fn render_controls(html: &mut String, s: &State, frame: &Frame) {
         if s.scientific { "1" } else { "0" },
         &[("0", "Cinematic"), ("1", "Scientific")],
     );
-    html.push_str("<details><summary>Emission model</summary><p class='hint'>Cinematic uses stylized thermal emission. Scientific uses a dimensionless Page–Thorne disk profile with zero torque at the ISCO. The observed bolometric intensity scales as g⁴, where g is the observed-to-emitted frequency ratio. Neither mode simulates GRMHD.</p></details>");
+    html.push_str("<details><summary>Emission model</summary><p class='hint'>Volume uses radial profiles from a published GRMHD simulation, with modeled turbulence and thermal color. Scientific uses the Page–Thorne surface flux with zero torque at the ISCO. The observed bolometric intensity scales as g⁴, where g is the observed-to-emitted frequency ratio.</p></details>");
     frame.exposure().write(html);
     select(
         html,
         "disk",
         "Accretion disk",
         s.disk,
-        &["Off", "Opaque", "Optically thin"],
+        &["Off", "Opaque", "Optically thin", "Volume"],
     );
+    if s.disk == 3 {
+        if s.scientific {
+            html.push_str("<p class='hint'>Scientific uses an opaque disk. Choose Cinematic to see the plasma volume.</p>");
+        } else {
+            html.push_str("<p class='hint'>Volume approximates light emission and absorption through the plasma.</p>");
+            for dial in frame.plasma() {
+                dial.write(html);
+            }
+        }
+    }
     html.push_str("<button type='button' class='button' data-action='export' aria-haspopup='dialog' aria-controls='export-dialog'>Export snapshot</button></section>");
 }
 
@@ -609,6 +650,9 @@ fn quality(html: &mut String, s: &State) {
 }
 
 pub fn html(s: &State) -> String {
+    if s.mode == "echoes" {
+        return crate::echoes::panel(s);
+    }
     let frame = Frame::from(s);
     LAST.set(Some(frame));
     let mut html = String::new();
@@ -664,6 +708,9 @@ pub fn html(s: &State) -> String {
 }
 
 pub fn update(s: &State) {
+    if s.mode == "echoes" {
+        return;
+    }
     experiments::update(s);
     let frame = Frame::from(s);
     let Some(last) = LAST.replace(Some(frame)) else {
@@ -683,7 +730,11 @@ pub fn update(s: &State) {
         || c.fov != old.fov
         || c.azimuth != old.azimuth
         || c.yaw != old.yaw
-        || c.pitch != old.pitch;
+        || c.pitch != old.pitch
+        || c.roll != old.roll;
+    let plasma_changed = s.disk == 3
+        && !s.scientific
+        && (frame.opacity != last.opacity || frame.thickness != last.thickness);
     let clocks_changed = s.mode == "lab"
         && (frame.time != last.time
             || frame.proper != last.proper
@@ -691,6 +742,7 @@ pub fn update(s: &State) {
             || frame.mass != last.mass
             || c.spin != old.spin);
     if !camera_changed
+        && !plasma_changed
         && !clocks_changed
         && frame.traced == last.traced
         && frame.rotation == last.rotation
@@ -741,6 +793,11 @@ pub fn update(s: &State) {
         }
     }
     frame.exposure().sync(&doc, &last.exposure());
+    if plasma_changed {
+        for (current, previous) in frame.plasma().iter().zip(last.plasma()) {
+            current.sync(&doc, &previous);
+        }
+    }
     if clocks_changed {
         frame.reference().sync(&doc, &last.reference());
         clocks(s, |id, _, v| text(&doc, id, v));
@@ -966,6 +1023,9 @@ pub fn project(s: &State) {
 }
 
 pub fn overlay(s: &State, aspect: f64) -> String {
+    if s.mode == "echoes" {
+        return String::new();
+    }
     let mut html = if s.mode == "experiments" {
         experiments::overlay(s, aspect)
     } else {

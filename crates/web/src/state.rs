@@ -1,6 +1,6 @@
 use crate::{experiments, output::Perf};
 use horizon_physics::{
-    horizon, isco, lapse,
+    flash, horizon, isco, lapse,
     ray::{trace, Trace},
     Camera,
 };
@@ -11,6 +11,10 @@ use web_sys::UrlSearchParams;
 
 const MARGIN: f64 = 0.05;
 const MAX_RADIUS: f64 = 120.0;
+const MIN_INCLINATION: f64 = 1.0_f64.to_radians();
+const MAX_PITCH: f64 = 89.0_f64.to_radians();
+const DEFAULT_OPACITY: f32 = 1.0;
+const DEFAULT_THICKNESS: f32 = 0.065;
 const MAX_QUERY_BYTES: usize = 8192;
 const SPEEDS: [f64; 7] = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
 
@@ -26,10 +30,16 @@ pub struct State {
     pub speed: f64,
     pub exposure: f32,
     pub disk: u32,
+    pub opacity: f32,
+    pub thickness: f32,
     pub scientific: bool,
     pub quality: u32,
     pub experiment: usize,
     pub observer: String,
+    pub free: bool,
+    pub separation: f64,
+    pub echo_view: u32,
+    pub tilt: f64,
     pub rotation: f64,
     pub selected: Option<[f64; 2]>,
     pub trace: Option<Trace>,
@@ -54,11 +64,17 @@ impl Default for State {
             playing: true,
             speed: 1.0,
             exposure: 1.0,
-            disk: 1,
+            disk: 3,
+            opacity: DEFAULT_OPACITY,
+            thickness: DEFAULT_THICKNESS,
             scientific: false,
             quality: 1,
             experiment: 1,
             observer: "zamo".into(),
+            free: false,
+            separation: 170.0,
+            echo_view: 0,
+            tilt: 36.0,
             rotation: 0.0,
             selected: None,
             trace: None,
@@ -146,6 +162,26 @@ fn zoom(fov: f64, gain: f64) -> f64 {
 }
 
 impl State {
+    pub(crate) fn flash(&self) -> flash::Flash {
+        flash::solve_at(self.separation)
+    }
+
+    pub(crate) fn optics(&self, w: u32, h: u32) -> horizon_optics::Params {
+        let mut p = horizon_optics::params(
+            &self.cam,
+            w,
+            h,
+            self.time,
+            self.exposure,
+            self.disk,
+            self.scientific,
+            self.quality,
+        );
+        p.lens.z = self.opacity;
+        p.lens.w = self.thickness;
+        p
+    }
+
     pub fn from_url() -> Self {
         let Some(window) = web_sys::window() else {
             return Self::default();
@@ -187,18 +223,25 @@ impl State {
             "metric",
             "spin",
             "observer",
+            "free",
             "radius",
             "inclination",
             "azimuth",
             "yaw",
             "pitch",
+            "roll",
             "fov",
             "mass",
             "reference_radius",
             "exposure",
             "disk",
+            "opacity",
+            "thickness",
             "scientific",
             "quality",
+            "separation",
+            "echo_view",
+            "tilt",
             "rotation",
             "speed",
         ] {
@@ -230,7 +273,7 @@ impl State {
         }
         let value = |key| params.get(key).as_deref().and_then(number);
         if let (Some(u), Some(v)) = (value("u"), value("v")) {
-            if u.abs() <= 32.0 && v.abs() <= 1.0 {
+            if s.mode != "echoes" && u.abs() <= 32.0 && v.abs() <= 1.0 {
                 s.selected = Some([u, v]);
                 s.trace = Some(trace(&s.cam, u, v));
                 s.playing = false;
@@ -255,13 +298,42 @@ impl State {
         // All string controls are drawn from closed enums; no original query,
         // fragment, credentials or arbitrary parameter values are propagated.
         let mut url = format!(
-             "{base}?mode={}&experiment={}&metric={}&spin={}&mass={}&observer={}&radius={}&inclination={}&azimuth={}&yaw={}&pitch={}&reference_radius={}&exposure={}&disk={}&scientific={}&quality={}&rotation={}&speed={}&time={}&playing={}",
-             self.mode, self.experiment, if c.spin == 0.0 { "schwarzschild" } else { "kerr" },
-             c.spin, self.mass, self.observer, c.radius, c.inclination.to_degrees(),
-             wrap(c.azimuth).to_degrees(), c.yaw.to_degrees(), c.pitch.to_degrees(),
-             self.reference_radius, self.exposure, self.disk, u8::from(self.scientific),
-             self.quality, self.rotation, self.speed, self.time, u8::from(self.playing),
-         );
+            "{base}?mode={}&experiment={}&metric={}&spin={}&mass={}&observer={}&free={}\
+             &radius={}&inclination={}&azimuth={}&yaw={}&pitch={}&roll={}&reference_radius={}\
+             &exposure={}&disk={}&opacity={}&thickness={}&scientific={}&quality={}\
+             &separation={}&echo_view={}&tilt={}&rotation={}&speed={}&time={}&playing={}",
+            self.mode,
+            self.experiment,
+            if c.spin == 0.0 {
+                "schwarzschild"
+            } else {
+                "kerr"
+            },
+            c.spin,
+            self.mass,
+            self.observer,
+            u8::from(self.free),
+            c.radius,
+            c.inclination.to_degrees(),
+            wrap(c.azimuth).to_degrees(),
+            c.yaw.to_degrees(),
+            c.pitch.to_degrees(),
+            c.roll.to_degrees(),
+            self.reference_radius,
+            self.exposure,
+            self.disk,
+            self.opacity,
+            self.thickness,
+            u8::from(self.scientific),
+            self.quality,
+            self.separation,
+            self.echo_view,
+            self.tilt,
+            self.rotation,
+            self.speed,
+            self.time,
+            u8::from(self.playing),
+        );
         // Fit the default flash view to the recipient's screen, but preserve
         // the exact lens behind a picked ray or a manually framed shot.
         if !self.auto_flash_fov || self.selected.is_some() {
@@ -315,6 +387,16 @@ impl State {
         self.time_error = 0.0;
         self.proper = 0.0;
         self.launch = None;
+    }
+
+    fn change_observer(&mut self, observer: &str) {
+        if self.observer != observer {
+            observer.clone_into(&mut self.observer);
+            self.free &= observer == "zamo";
+            self.invalidate();
+            self.reset_clocks();
+            self.sync_observer();
+        }
     }
 
     fn sync_observer(&mut self) {
@@ -376,9 +458,59 @@ impl State {
         });
     }
 
+    /// Translate the viewpoint, not the physical velocity of the observer.
+    /// Distances are fractions of the current radius in the spherical chart.
+    pub(crate) fn fly_local(&mut self, forward: f64, right: f64, up: f64) {
+        if !self.free || (forward == 0.0 && right == 0.0 && up == 0.0) {
+            return;
+        }
+        let c = &mut self.cam;
+        let (sy, cy) = c.yaw.sin_cos();
+        let (sp, cp) = c.pitch.sin_cos();
+        let (sr, cr) = c.roll.sin_cos();
+        // Same (outward, down, right) basis and roll convention as direction().
+        let sight = [-cy * cp, -sp, sy * cp];
+        let horizontal = [sy, 0.0, cy];
+        let vertical = [cy * sp, -cp, -sy * sp];
+        let screen_right: [f64; 3] = std::array::from_fn(|i| cr * horizontal[i] + sr * vertical[i]);
+        let [dr, down, across] = std::array::from_fn(|i| {
+            forward * sight[i]
+                + right * screen_right[i]
+                + up * (cr * vertical[i] - sr * horizontal[i])
+        });
+
+        // Take the old meridian as x-z. Recover the new position and express
+        // both sight and screen-right in its basis, keeping the world attitude.
+        let (st, ct) = c.inclination.sin_cos();
+        let meridian = |[r, t, p]: [f64; 3]| [st * r + ct * t, p, ct * r - st * t];
+        let [x, y, z] = meridian([1.0 + dr, down, across]);
+        let rho = x.hypot(y);
+        let delta = y.atan2(x);
+        c.radius *= rho.hypot(z);
+        c.azimuth = wrap(c.azimuth + delta);
+        c.inclination = rho.atan2(z).clamp(MIN_INCLINATION, PI - MIN_INCLINATION);
+
+        let (sd, cd) = delta.sin_cos();
+        let (st, ct) = c.inclination.sin_cos();
+        let transport = |axis| {
+            let [x, y, z] = meridian(axis);
+            let radial = cd * x + sd * y;
+            [st * radial + ct * z, ct * radial - st * z, cd * y - sd * x]
+        };
+        let [r, t, p] = transport(sight);
+        c.yaw = p.atan2(-r);
+        c.pitch = (-t).atan2(r.hypot(p)).clamp(-MAX_PITCH, MAX_PITCH);
+        let [r, t, p] = transport(screen_right);
+        let (sy, cy) = c.yaw.sin_cos();
+        let (sp, cp) = c.pitch.sin_cos();
+        c.roll = (sp * (cy * r - sy * p) - cp * t).atan2(sy * r + cy * p);
+        self.reframe();
+    }
+
     fn preset(&mut self, id: usize) {
         self.invalidate();
         self.reset_clocks();
+        self.free = false;
         self.mode = "experiments".into();
         self.experiment = id;
         experiments::preset(self, id);
@@ -407,7 +539,10 @@ impl State {
         self.invalidate();
         self.reset_clocks();
         self.auto_flash_fov = false;
-        self.disk = 1;
+        self.free = false;
+        self.disk = 3;
+        self.opacity = DEFAULT_OPACITY;
+        self.thickness = DEFAULT_THICKNESS;
         self.scientific = false;
         self.exposure = 1.0;
         self.sync_observer();
@@ -418,17 +553,33 @@ impl State {
             return;
         }
         // Do not carry a specialized vacuum/flash setup into a new flight.
-        if self.mode == "experiments"
+        if matches!(self.mode.as_str(), "experiments" | "echoes")
             && matches!(mode, "flight" | "cinema" | "observatory" | "benchmark")
         {
             self.cam = Camera::default();
             self.observer = "zamo".into();
-            self.disk = 1;
+            self.disk = 3;
             self.speed = 1.0;
             self.scientific = false;
         }
         match mode {
             "experiments" => return self.preset(self.experiment),
+            "echoes" => {
+                self.cam = Camera {
+                    radius: 6.0,
+                    inclination: FRAC_PI_2,
+                    fov: 140.0_f64.to_radians(),
+                    ..Camera::default()
+                };
+                "zamo".clone_into(&mut self.observer);
+                self.sync_observer();
+                self.disk = 0;
+                self.scientific = false;
+                self.playing = false;
+                self.speed = 2.0;
+                self.echo_view = 0;
+                self.rotation = 0.0;
+            }
             "cinema" => {
                 self.observer = "orbit".into();
                 self.sync_observer();
@@ -449,8 +600,12 @@ impl State {
         }
         self.invalidate();
         self.reset_clocks();
-        self.auto_flash_fov = false;
+        self.free = false;
+        self.auto_flash_fov = mode == "echoes";
         self.mode = mode.into();
+        if self.mode == "echoes" {
+            crate::echoes::fit(self);
+        }
     }
 
     pub fn set(&mut self, key: &str, value: &str) {
@@ -467,11 +622,8 @@ impl State {
                 return;
             }
             "observer" => {
-                if matches!(value, "zamo" | "orbit" | "fall") && value != self.observer {
-                    self.observer = value.into();
-                    self.invalidate();
-                    self.reset_clocks();
-                    self.sync_observer();
+                if self.mode != "echoes" && matches!(value, "zamo" | "orbit" | "fall") {
+                    self.change_observer(value);
                 }
                 return;
             }
@@ -507,14 +659,53 @@ impl State {
     }
 
     fn set_number(&mut self, key: &str, x: f64) {
+        // The map can move; the detector and its projection cannot. This gate
+        // also covers continuous inputs (wheel, drag, keyboard) and deep links.
+        if self.mode == "echoes"
+            && matches!(
+                key,
+                "spin"
+                    | "radius"
+                    | "inclination"
+                    | "azimuth"
+                    | "yaw"
+                    | "pitch"
+                    | "roll"
+                    | "fov"
+                    | "disk"
+            )
+        {
+            return;
+        }
         match key {
+            "free" if self.mode == "flight" => {
+                self.free = x >= 0.5;
+                if self.free {
+                    self.change_observer("zamo");
+                }
+            }
+            "separation" => {
+                let separation = x.clamp(145.0, 179.9);
+                if self.separation != separation {
+                    self.separation = separation;
+                    if self.mode == "echoes" {
+                        self.playing = false;
+                        self.reset_clocks();
+                        crate::echoes::fit(self);
+                    }
+                }
+            }
+            "echo_view" => self.echo_view = x.round().clamp(0.0, 1.0) as u32,
+            "tilt" => self.tilt = x.clamp(8.0, 90.0),
             "mass" => self.mass = x.clamp(1.0, 1e11),
             "reference_radius" => {
                 self.reference_radius = x.clamp(horizon(self.cam.spin) + MARGIN, MAX_RADIUS)
             }
             "rotation" => self.rotation = x.clamp(-180.0, 180.0),
             "exposure" => self.exposure = x.clamp(0.05, 8.0) as f32,
-            "disk" => self.disk = x.round().clamp(0.0, 2.0) as u32,
+            "disk" => self.disk = x.round().clamp(0.0, 3.0) as u32,
+            "opacity" => self.opacity = x.clamp(0.0, 4.0) as f32,
+            "thickness" => self.thickness = x.clamp(0.01, 0.18) as f32,
             "scientific" => self.scientific = x >= 0.5,
             "quality" => self.quality = x.round().clamp(0.0, 2.0) as u32,
             "speed" => {
@@ -539,11 +730,14 @@ impl State {
                             _ => x,
                         };
                     }
-                    _ => self.cam.inclination = x.clamp(1.0, 179.0).to_radians(),
+                    _ => {
+                        self.cam.inclination =
+                            x.to_radians().clamp(MIN_INCLINATION, PI - MIN_INCLINATION)
+                    }
                 }
                 self.reframe();
             }
-            "azimuth" | "yaw" | "pitch" | "fov" => {
+            "azimuth" | "yaw" | "pitch" | "roll" | "fov" => {
                 let old = self.cam;
                 let (pan, gain) = self.lens(self.time);
                 let start = self.launch.get_or_insert(old);
@@ -557,8 +751,12 @@ impl State {
                         start.yaw = wrap(self.cam.yaw - pan);
                     }
                     "pitch" => {
-                        self.cam.pitch = x.clamp(-89.0, 89.0).to_radians();
+                        self.cam.pitch = x.to_radians().clamp(-MAX_PITCH, MAX_PITCH);
                         start.pitch = self.cam.pitch;
+                    }
+                    "roll" => {
+                        self.cam.roll = x.clamp(-180.0, 180.0).to_radians();
+                        start.roll = self.cam.roll;
                     }
                     _ => {
                         self.auto_flash_fov = false;

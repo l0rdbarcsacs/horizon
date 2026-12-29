@@ -7,8 +7,8 @@ use exr::{
         magic_number, BlockDescription, MetaData,
     },
 };
-use horizon_optics::{light, params, transfer, Params, Vec2, Vec3};
-use horizon_physics::{flash, horizon, isco, photon_radius, tg};
+use horizon_optics::{light, transfer, Params, Vec2, Vec3};
+use horizon_physics::{flash, horizon, isco, lapse, photon_radius, tg};
 use js_sys::{Array, Promise, Uint8Array};
 use serde::Serialize;
 use std::{
@@ -39,8 +39,12 @@ pub fn perform(action: &str, s: &State, canvas: &HtmlCanvasElement) -> Result<St
     match action {
         "share" => share(s),
         "csv" => {
-            let csv = trajectory(s)?;
-            download("horizon-ray.csv", "text/csv;charset=utf-8", csv.as_bytes())?;
+            let (name, csv) = if s.mode == "echoes" {
+                ("horizon-echoes.csv", echo_trajectories(s)?)
+            } else {
+                ("horizon-ray.csv", trajectory(s)?)
+            };
+            download(name, "text/csv;charset=utf-8", csv.as_bytes())?;
             Ok("CSV download requested.".into())
         }
         "json" => {
@@ -50,6 +54,22 @@ pub fn perform(action: &str, s: &State, canvas: &HtmlCanvasElement) -> Result<St
             let json = manifest(s, w, h, backend.as_deref())?;
             download("horizon-scene.json", "application/json", &json)?;
             Ok("JSON download requested.".into())
+        }
+        // The optical frame contains neither the projected paths nor the sky pulses.
+        "png" if s.mode == "echoes" && s.echo_view == 0 => {
+            let map = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|doc| doc.get_element_by_id("echo-map"))
+                .ok_or("Wait for the coordinate map before exporting.")?;
+            download(
+                "horizon-echoes.svg",
+                "image/svg+xml;charset=utf-8",
+                map.outer_html().as_bytes(),
+            )?;
+            Ok("SVG download requested.".into())
+        }
+        "png" | "exr" if s.mode == "echoes" => {
+            Err("Use the coordinate map for SVG, or export both paths as CSV or JSON.".into())
         }
         "png" | "exr" => {
             if w == 0 || h == 0 {
@@ -130,12 +150,27 @@ fn manifest(
     backend: Option<&str>,
 ) -> Result<Vec<u8>, &'static str> {
     #[derive(Serialize)]
+    struct EchoPaths {
+        coordinates: &'static str,
+        time: &'static str,
+        separation_deg: f64,
+        coordinate_delay_tg: f64,
+        detector_clock_rate: f64,
+        detector_arrival_a_seconds: f64,
+        detector_arrival_b_seconds: f64,
+        a: Vec<flash::PathPoint>,
+        b: Vec<flash::PathPoint>,
+    }
+
+    #[derive(Serialize)]
     struct FlashReport {
         a: flash::Arrival,
         b: flash::Arrival,
         g: f64,
         observer_delay_tg: f64,
         observer_delay_seconds: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        paths: Option<EchoPaths>,
     }
 
     #[derive(Serialize)]
@@ -146,6 +181,7 @@ fn manifest(
         backend: Option<&'a str>,
         width: u32,
         height: u32,
+        effective_disk: u32,
         constants: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         flash: Option<FlashReport>,
@@ -155,6 +191,11 @@ fn manifest(
 
     let c = 299_792_458.0;
     let tg_seconds = tg(s.mass);
+    let solution = match s.mode.as_str() {
+        "echoes" => Some(s.flash()),
+        "experiments" if s.experiment == 1 => Some(flash::solve()),
+        _ => None,
+    };
     // Serialize State by reference: the full trace, disk hits, and last
     // completed benchmark can be considerably larger than the camera state.
     serde_json::to_vec_pretty(&Manifest {
@@ -164,10 +205,14 @@ fn manifest(
         backend,
         width,
         height,
+        // Preserve the requested disk in State even when scientific rendering
+        // substitutes the opaque plane for the cinematic volume.
+        effective_disk: s.optics(width, height).disk.w as u32,
         constants: serde_json::json!({
             "coordinates": "Boyer-Lindquist",
             "mass_unit": "solar mass",
             "angle_unit": "radian",
+            "map_angle_unit": "degree (separation, rotation, tilt)",
             "length_unit": "GM/c^2",
             "time_unit": "GM/c^3",
             "speed_unit": "c",
@@ -178,22 +223,59 @@ fn manifest(
             "isco_rg": isco(s.cam.spin),
             "equatorial_photon_radius_positive_phi_rg": photon_radius(s.cam.spin),
             "disk_outer_rg": 90,
+            "disk_modes": ["off", "opaque", "thin", "volume"],
+            "volume_controls": "opacity: density multiplier; thickness: scale height / radius",
             "screen_uv": "u=(2*x/width-1)*width/height, v=1-2*y/height; origin top left",
             "ray": "Backward integration from t=0, local photon energy 1, future covariant momenta"
         }),
-        flash: (s.mode == "experiments" && s.experiment == 1).then(|| {
-            let flash::Flash { a, b, g, delay } = flash::solve();
-            FlashReport {
-                a,
-                b,
-                g,
-                observer_delay_tg: delay,
-                observer_delay_seconds: delay * tg_seconds,
-            }
+        flash: solution.map(|flash::Flash { a, b, g, delay }| FlashReport {
+            a,
+            b,
+            g,
+            observer_delay_tg: delay,
+            observer_delay_seconds: delay * tg_seconds,
+            paths: (s.mode == "echoes").then(|| {
+                let detector_clock_rate = lapse(&s.cam);
+                let [path_a, path_b] = flash::paths(s.separation);
+                EchoPaths {
+                    coordinates: "Schwarzschild equatorial x=r cos(phi), y=r sin(phi) in GM/c^2",
+                    time: "Forward coordinate time in GM/c^3 from emission; detector clock zero at t=0",
+                    separation_deg: s.separation,
+                    coordinate_delay_tg: b.travel - a.travel,
+                    detector_clock_rate,
+                    detector_arrival_a_seconds: a.travel * detector_clock_rate * tg_seconds,
+                    detector_arrival_b_seconds: b.travel * detector_clock_rate * tg_seconds,
+                    a: path_a,
+                    b: path_b,
+                }
+            }),
         }),
         state: s,
     })
     .map_err(|_| "Could not serialize the scene.")
+}
+
+fn echo_trajectories(s: &State) -> Result<String, &'static str> {
+    let mut csv = String::from(
+        "path,x_rg,y_rg,coordinate_time_tg,coordinate_time_seconds,detector_clock_seconds\r\n",
+    );
+    let tg_seconds = tg(s.mass);
+    let detector_clock_rate = lapse(&s.cam);
+    for (branch, points) in ["A", "B"].into_iter().zip(flash::paths(s.separation)) {
+        for point in points {
+            write!(
+                csv,
+                "{branch},{},{},{},{},{}\r\n",
+                point.x,
+                point.y,
+                point.time,
+                point.time * tg_seconds,
+                point.time * detector_clock_rate * tg_seconds,
+            )
+            .map_err(|_| "Could not serialize the flash trajectories.")?;
+        }
+    }
+    Ok(csv)
 }
 
 fn trajectory(s: &State) -> Result<String, &'static str> {
@@ -321,16 +403,7 @@ impl Frame {
             _ => &[0.0],
         };
         Ok(Self {
-            p: params(
-                &s.cam,
-                w,
-                h,
-                s.time,
-                s.exposure,
-                s.disk,
-                s.scientific,
-                s.quality,
-            ),
+            p: s.optics(w, h),
             offsets,
             limited: requested > limit,
         })

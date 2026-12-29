@@ -47,11 +47,15 @@ fn build(compiler: &Path, compute: bool) -> Result<String, Box<dyn Error>> {
         .validate(&module)
         .map_err(|e| e.emit_to_string(&source))?;
     let expected: &[_] = if compute {
-        &[(Compute, "transfer_compute")]
+        &[
+            (Compute, "transfer_compute"),
+            (Compute, "transfer_software"),
+        ]
     } else {
         &[
             (Vertex, "vertex"),
             (Fragment, "map"),
+            (Fragment, "map_software"),
             (Fragment, "shade"),
             (Fragment, "accumulate"),
             (Fragment, "reduce"),
@@ -88,7 +92,7 @@ fn validate_fragment(
 ) -> Result<(), Box<dyn Error>> {
     let name = entry.name.as_str();
     let expected = match name {
-        "map" => 0..=0,
+        "map" | "map_software" => 0..=0,
         "shade" => 0..=3,
         "accumulate" => 0..=4,
         "reduce" => 1..=1,
@@ -133,7 +137,7 @@ fn validate_fragment(
     }
 
     // Only the transfer map writes multiple color attachments.
-    if name != "map"
+    if !matches!(name, "map" | "map_software")
         && !entry.function.result.as_ref().is_some_and(|out| {
             matches!(out.binding, Some(Binding::Location { location: 0, .. }))
                 && matches!(
@@ -154,7 +158,11 @@ fn validate_fragment(
 }
 
 fn validate_transfer(module: &naga::Module) -> Result<(), Box<dyn Error>> {
-    if module.entry_points[0].workgroup_size != [8, 8, 1] {
+    if module
+        .entry_points
+        .iter()
+        .any(|entry| entry.workgroup_size != [8, 8, 1])
+    {
         return Err("transfer_compute must use 8x8x1 workgroups".into());
     }
     for binding in 0..=2 {

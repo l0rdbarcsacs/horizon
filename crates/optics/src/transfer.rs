@@ -94,11 +94,17 @@ impl Clock {
     }
 }
 
-/// Return the first visible disk event and the background transfer record.
-/// The latter is the second event in thin mode, otherwise a sky direction
+/// Return the first plane event or the volume's integrated RGB and opacity.
+/// The background is the second event in thin mode, otherwise a sky direction
 /// (w=0), capture (w=-1), or the integration budget limit (w=-2).
 #[inline]
 pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
+    integrate::<false>(p, uv)
+}
+
+/// Specialize only the plasma material, never the geodesic or its tolerance.
+#[inline]
+pub fn integrate<const COMPACT: bool>(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
     let a = p.hole.x;
     let r = p.hole.y;
     let sin_th = p.hole.z.sin();
@@ -115,9 +121,9 @@ pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
     let rr = r * r + a2;
     let area = rr * rr - a2 * delta * sin_th * sin_th;
 
-    // Backward sight in the comoving triad: pitch up, then yaw right.
-    let x = uv.x * p.view.z;
-    let y = uv.y * p.view.z;
+    // Rotate the screen basis before pitching and yawing the comoving triad.
+    let x = (uv.x * p.lens.x - uv.y * p.lens.y) * p.view.z;
+    let y = (uv.x * p.lens.y + uv.y * p.lens.x) * p.view.z;
     let norm = 1.0 / (1.0 + x * x + y * y).sqrt();
     let cp = p.look.y.cos();
     let sp = p.look.y.sin();
@@ -181,6 +187,8 @@ pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
     let disk_inner = 1.0 / p.disk.x;
     let disk_outer = 1.0 / p.disk.y;
     let horizon_accel = potential.radial(horizon);
+    let plane = p.disk.w > 0.5 && p.disk.w < 2.5;
+    let volume = p.disk.w > 2.5 && p.lens.z > 0.0;
     let mut step = 0_u32;
     while step < budget {
         let k1 = potential.acceleration(q);
@@ -189,9 +197,9 @@ pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
         if q.x >= disk_inner && velocity.x >= 0.0 && k1.x >= 0.0 && horizon_accel >= 0.0 {
             return (first, captured);
         }
-        let want_hit = p.disk.w > 0.5 && (first.x == 0.0 || p.disk.w > 1.5);
+        let want_hit = plane && (first.x == 0.0 || p.disk.w > 1.5);
         let mut gap = (horizon - q.x).max(0.000_005);
-        if want_hit && (q.x >= disk_outer || velocity.x > 0.0) {
+        if (want_hit || volume) && (q.x >= disk_outer || velocity.x > 0.0) {
             gap = gap.min(q.x);
         }
         let speed = velocity.x.abs() + 0.5 * max_h * k1.x.abs();
@@ -231,6 +239,43 @@ pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
                 first = hit;
             }
         }
+        // Vacuum before (or between) emitting segments still contributes to
+        // the retarded clock, even for a ray that never crosses the equator.
+        let terminal = next.x >= horizon || next.x <= 0.0;
+        let march =
+            volume && first.w < 1.0 && q.x.max(next.x) > disk_outer && q.x.min(next.x) < disk_inner;
+        if march || (!terminal && (want_hit || volume || a != 0.0)) {
+            let mut end = next;
+            let mut t = 1.0;
+            if terminal {
+                // Only the material side of a terminal interval is needed.
+                // Do not integrate the clock through either coordinate pole.
+                let edge = if next.x <= 0.0 {
+                    disk_outer
+                } else {
+                    disk_inner
+                };
+                t = crossing(
+                    q.x - edge,
+                    next.x - edge,
+                    tangent.x,
+                    path.quadratic.x,
+                    path.cubic.x,
+                );
+                end = path.at(t);
+            }
+            let advance = clock.advance(path, h, t);
+            if march {
+                first = if COMPACT {
+                    crate::lumen::compact(p, q, end, elapsed, advance, h * t, e, lz, first)
+                } else {
+                    crate::lumen::march(p, q, end, elapsed, advance, h * t, e, lz, first)
+                };
+            }
+            if !terminal {
+                elapsed += advance;
+            }
+        }
         if next.x >= horizon {
             return (first, captured);
         }
@@ -245,9 +290,6 @@ pub fn transfer(p: &Params, uv: Vec2) -> (Vec4, Vec4) {
                 first,
                 Vec4::new(c * sky.y - s * sky.z, s * sky.y + c * sky.z, sky.w, 0.0) * inv_len,
             );
-        }
-        if want_hit || a != 0.0 {
-            elapsed += clock.advance(path, h, 1.0);
         }
         q = next;
         velocity += change;
@@ -265,6 +307,21 @@ mod tests {
     fn sample(cam: &Camera, uv: Vec2, disk: u32) -> (Vec4, Vec4) {
         let p = params(cam, 640, 480, 0.0, 1.0, disk, true, 2);
         transfer(&p, uv)
+    }
+
+    #[test]
+    fn software_volume_preserves_the_ray_fate_and_supports_grazing_incidence() {
+        let cam = Camera {
+            inclination: core::f64::consts::FRAC_PI_2,
+            ..Camera::default()
+        };
+        let p = params(&cam, 320, 180, 19.0, 1.0, 3, false, 1);
+        for u in [0., 0.3, 0.55, 1., 1.5] {
+            let uv = Vec2::new(u, 0.);
+            let (rgb, back) = integrate::<true>(&p, uv);
+            assert_eq!(back, transfer(&p, uv).1);
+            assert!(rgb.is_finite() && rgb.x > 0. && (0.0..=1.0).contains(&rgb.w));
+        }
     }
 
     #[test]
@@ -321,6 +378,88 @@ mod tests {
         assert_eq!(opaque, front);
         assert_eq!(sky.w, 0.0);
         assert!((sky.length() - 1.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn quarter_roll_rotates_the_image_plane_before_yaw_and_pitch() {
+        let cam = Camera {
+            spin: 0.85,
+            velocity: 0.22,
+            radial: -0.18,
+            yaw: 0.12,
+            pitch: 0.07,
+            ..Camera::default()
+        };
+        let rolled = Camera {
+            roll: core::f64::consts::FRAC_PI_2,
+            ..cam
+        };
+        let (hit, back) = sample(&cam, Vec2::new(0.3, -0.75), 1);
+        let (rotated, sky) = sample(&rolled, Vec2::new(-0.75, -0.3), 1);
+        assert!(hit.x > 0.0);
+        assert!((rotated - hit).length() < 0.001);
+        assert!((sky - back).length() < 0.001);
+    }
+
+    #[test]
+    fn edge_on_volume_emits_without_a_surface_crossing() {
+        for offset in [0.0, 0.015] {
+            let cam = Camera {
+                inclination: core::f64::consts::FRAC_PI_2 - offset,
+                ..Camera::default()
+            };
+            let (plane, _) = sample(&cam, Vec2::ZERO, 2);
+            assert_eq!(plane, Vec4::ZERO);
+            let p = params(&cam, 640, 480, 0.0, 1.0, 3, false, 2);
+            let (hit, back) = transfer(&p, Vec2::ZERO);
+            assert_eq!(back.w, -1.0);
+            assert!(hit.is_finite() && hit.truncate().max_element() > 0.0);
+            assert!(hit.w > 0.0 && hit.w <= 1.0);
+        }
+    }
+
+    #[test]
+    fn captured_polar_ray_stays_dark_above_the_atmosphere() {
+        let cam = Camera {
+            inclination: 0.35,
+            ..Camera::default()
+        };
+        let mut p = params(&cam, 640, 480, 0.0, 1.0, 3, false, 2);
+        p.lens.z = 4.0;
+        p.lens.w = 0.18;
+        let (hit, back) = transfer(&p, Vec2::ZERO);
+        assert_eq!(back.w, -1.0);
+        assert_eq!(hit, Vec4::ZERO);
+    }
+
+    #[test]
+    fn empty_volume_preserves_vacuum_capture_and_escape() {
+        let cam = Camera {
+            spin: 0.9,
+            inclination: core::f64::consts::FRAC_PI_2,
+            ..Camera::default()
+        };
+        let mut p = params(&cam, 640, 480, 0.0, 1.0, 3, false, 2);
+        p.lens.z = 0.0;
+        for (uv, fate) in [(Vec2::ZERO, -1.0), (Vec2::X, 0.0)] {
+            let (hit, back) = transfer(&p, uv);
+            assert_eq!(back.w, fate);
+            assert_eq!(hit, Vec4::ZERO);
+            assert_eq!((hit, back), sample(&cam, uv, 0));
+        }
+    }
+
+    #[test]
+    fn scientific_volume_request_uses_the_opaque_surface() {
+        let cam = Camera::default();
+        let uv = Vec2::new(0.0, -0.645);
+        let mut p = params(&cam, 640, 480, 0.0, 1.0, 3, true, 2);
+        p.lens.z = 0.0;
+        p.lens.w = 0.18;
+        let (hit, back) = transfer(&p, uv);
+        assert_eq!((hit, back), sample(&cam, uv, 1));
+        let hdr = crate::light::radiance(&p, uv, hit, back);
+        assert!(hdr.x > 0.0 && hdr.x == hdr.y && hdr.y == hdr.z);
     }
 
     #[test]

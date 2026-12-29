@@ -12,7 +12,7 @@ use exr::{
     meta::header::Header,
     prelude::{ChannelDescription, SampleType},
 };
-use horizon_optics::{light, params, transfer::transfer, Params, Vec2, Vec3, Vec4};
+use horizon_optics::{light, lumen, params, transfer::transfer, Params, Vec2, Vec3, Vec4};
 use horizon_physics::{
     ray::{trace, Fate, Hit},
     Camera,
@@ -36,6 +36,8 @@ enum Disk {
     Off = 0,
     Opaque = 1,
     Thin = 2,
+    /// Finite-height plasma in the cinematic profile; opaque disk in scientific mode.
+    Volume = 3,
 }
 
 #[derive(Args)]
@@ -50,6 +52,12 @@ struct Scene {
     exposure: f32,
     #[arg(long, value_enum, default_value = "opaque")]
     disk: Disk,
+    /// Extinction multiplier for the volume, from 0 (vacuum) to 4.
+    #[arg(long, default_value_t = 1.0)]
+    opacity: f32,
+    /// Plasma scale height H/r, from 0.01 to 0.18.
+    #[arg(long, default_value_t = 0.065)]
+    thickness: f32,
     /// Select scientific instead of cinematic coloration.
     #[arg(long)]
     scientific: bool,
@@ -103,7 +111,13 @@ impl Scene {
         if !(self.time as f32).is_finite() {
             return Err("--time exceeds the material model's f32 range".into());
         }
-        let p = params(
+        if !(0.0..=4.0).contains(&self.opacity) {
+            return Err("--opacity must be in [0, 4]".into());
+        }
+        if !(0.01..=0.18).contains(&self.thickness) {
+            return Err("--thickness must be in [0.01, 0.18]".into());
+        }
+        let mut p = params(
             &camera,
             width,
             height,
@@ -113,6 +127,8 @@ impl Scene {
             self.scientific,
             quality,
         );
+        p.lens.z = self.opacity;
+        p.lens.w = self.thickness;
         if precision == Precision::F32 {
             let radius = p.hole.y;
             let spin = p.hole.x;
@@ -155,11 +171,58 @@ impl Frame {
         ((2.0 * x - f64::from(self.width)) / h, (h - 2.0 * y) / h)
     }
 
+    // Use the independent f64 orbit, with the same plasma material as the live
+    // renderer. Its azimuth already includes dragging, so no rotation is due.
+    fn volume(&self, path: &horizon_physics::ray::Trace) -> Vec4 {
+        let Some(first) = path.points.first() else {
+            return Vec4::ZERO;
+        };
+        let position = |point: &horizon_physics::ray::Sample| {
+            let (st, ct) = point.theta.sin_cos();
+            let (sp, cp) = (point.phi - self.camera.azimuth).sin_cos();
+            let inv_sigma = (point.r * point.r + (self.camera.spin * ct).powi(2)).recip();
+            (
+                Vec4::new(
+                    point.r.recip() as f32,
+                    (st * cp) as f32,
+                    (st * sp) as f32,
+                    ct as f32,
+                ),
+                inv_sigma,
+            )
+        };
+        let mut acc = Vec4::ZERO;
+        let mut prev = first;
+        let (mut q, mut inv_sigma) = position(first);
+        for point in &path.points[1..] {
+            let (next, next_inv) = position(point);
+            // dλ_Mino = dλ_affine / Σ. Integrate on the adaptive camera path.
+            let h = (point.affine - prev.affine) * 0.5 * (inv_sigma + next_inv);
+            acc = lumen::march(
+                &self.p,
+                q,
+                next,
+                Vec2::new(0.0, -prev.t as f32),
+                Vec2::new(0.0, (prev.t - point.t) as f32),
+                h as f32,
+                path.energy as f32,
+                path.lz as f32,
+                acc,
+            );
+            q = next;
+            inv_sigma = next_inv;
+            prev = point;
+        }
+        acc
+    }
+
     fn reference(&self, u: f64, v: f64) -> (Vec4, Vec4, [f64; 3]) {
         let path = trace(&self.camera, u, v);
         let mut hit = Vec4::ZERO;
         let mut primary = [0.0; 3];
-        if self.p.disk.w > 0.5 {
+        if self.p.disk.w > 2.5 {
+            hit = self.volume(&path);
+        } else if self.p.disk.w > 0.5 {
             if let Some(first) = path.hits.first() {
                 hit = material_hit(first);
                 primary = [first.r, first.g, first.delay];
@@ -193,11 +256,13 @@ impl Frame {
         let (hit, back, primary) = match precision {
             Precision::F32 => {
                 let (hit, back) = transfer(&self.p, uv);
-                (
-                    hit,
-                    back,
-                    [f64::from(hit.x), f64::from(hit.z), f64::from(hit.w)],
-                )
+                // In the volume the record is integrated RGBA, not a surface event.
+                let primary = if self.p.disk.w > 2.5 {
+                    [0.0; 3]
+                } else {
+                    [f64::from(hit.x), f64::from(hit.z), f64::from(hit.w)]
+                };
+                (hit, back, primary)
             }
             Precision::F64 => self.reference(u, v),
         };
@@ -438,7 +503,9 @@ impl Benchmark {
             let mut frame = base;
             frame.camera.yaw += ((self.sweep * fraction) % 360.0).to_radians();
             frame.p.look.x = frame.camera.yaw as f32;
-            frame.p.view.w = (self.scene.time + f64::from(index)) as f32;
+            frame
+                .p
+                .set_time((self.scene.time + f64::from(index)) as f32);
             let mut elapsed = Duration::ZERO;
             let mut unresolved = 0_usize;
             let mut stats: [Comparison; 3] = Default::default();

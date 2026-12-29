@@ -63,6 +63,7 @@ impl Renderer {
         display: &TextureView,
         params: &Params,
         sample: usize,
+        queries: Option<&wgpu::QuerySet>,
     ) {
         let history = |index: usize| {
             targets.post.history[index].get_or_init(|| History {
@@ -76,8 +77,12 @@ impl Renderer {
         let current = history(sample % 2);
         if sample == 0 {
             // Shade writes alpha = 1. A new camera/time never reads stale history.
-            self.shade
-                .run(encoder, &targets.shade_group, [&current.view]);
+            self.shade.as_ref().unwrap_or(&self.accumulate).run(
+                encoder,
+                &targets.shade_group,
+                [&current.view],
+                None,
+            );
         } else {
             let previous = history(1 - sample % 2);
             let group = previous.accumulate.get_or_init(|| {
@@ -92,7 +97,7 @@ impl Renderer {
                     ],
                 )
             });
-            self.accumulate.run(encoder, group, [&current.view]);
+            self.accumulate.run(encoder, group, [&current.view], None);
         }
 
         // On software, request the inexpensive resolve without downgrading
@@ -111,9 +116,9 @@ impl Renderer {
             let first = current
                 .reduce
                 .get_or_init(|| self.reduction_source(&current.view));
-            self.reduce.run(encoder, first, [&pyramid.levels[0]]);
+            self.reduce.run(encoder, first, [&pyramid.levels[0]], None);
             for (source, dest) in pyramid.sources.iter().zip(&pyramid.levels[1..]) {
-                self.reduce.run(encoder, source, [dest]);
+                self.reduce.run(encoder, source, [dest], None);
             }
             (pyramid.levels.each_ref(), &current.glare)
         } else {
@@ -134,6 +139,15 @@ impl Renderer {
                 ],
             )
         });
-        self.resolve.run(encoder, resolve, [display]);
+        self.resolve.run(
+            encoder,
+            resolve,
+            [display],
+            queries.map(|query_set| wgpu::RenderPassTimestampWrites {
+                query_set,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(1),
+            }),
+        );
     }
 }

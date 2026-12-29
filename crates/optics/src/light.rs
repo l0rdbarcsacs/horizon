@@ -7,18 +7,28 @@ use spirv_std::num_traits::Float;
 mod atmosphere;
 
 fn sat(x: f32) -> f32 {
-    x.clamp(0.0, 1.0)
+    // f32::clamp contains an assertion that forces Rust-GPU to inline its
+    // entire call tree. These limits are constant and inputs are finite.
+    #[cfg(target_arch = "spirv")]
+    {
+        x.max(0.0).min(1.0)
+    }
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        x.clamp(0.0, 1.0)
+    }
 }
 
-fn cubic(x: f32) -> f32 {
+pub(crate) fn cubic(x: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn unit(x: f32) -> f32 {
+pub(crate) fn unit(x: f32) -> f32 {
     x - x.floor()
 }
 
 // Float lattice hash. Keep the lattice coordinates small even for long runs.
+#[cfg_attr(target_arch = "spirv", inline(never))]
 fn hash(i: f32, j: f32) -> f32 {
     let a = unit((i + 17.0) * 0.1031);
     let b = unit((j + 43.0) * 0.1030);
@@ -28,6 +38,7 @@ fn hash(i: f32, j: f32) -> f32 {
 }
 
 // The angular axis wraps at an integer cell boundary, not at a cut in phi.
+#[cfg_attr(target_arch = "spirv", inline(never))]
 fn noise(x: f32, y: f32, period: f32) -> f32 {
     let i = x.floor();
     let j = y.floor();
@@ -39,7 +50,10 @@ fn noise(x: f32, y: f32, period: f32) -> f32 {
     a + (b - a) * v
 }
 
-fn band(x: f32, phase: f32, rings: f32, cells: f32, footprint: f32) -> f32 {
+// Keep each octave a call in WGSL: expanding all hash trees inside every
+// integration branch can overwhelm the browser's software shader compiler.
+#[cfg_attr(target_arch = "spirv", inline(never))]
+pub(crate) fn band(x: f32, phase: f32, rings: f32, cells: f32, footprint: f32) -> f32 {
     let weight = cubic(sat(1.48 - footprint * rings));
     if weight <= 0.0 {
         return 0.0;
@@ -74,6 +88,7 @@ fn filament(x: f32, phase: f32, footprint: f32) -> f32 {
 
 // Log-radius and azimuth in turns give the same aspect ratio at every
 // radius. The large plumes carry the smaller, more slowly slipping wisps.
+#[cfg_attr(target_arch = "spirv", inline(never))]
 fn plasma(x: f32, phi: f32, age: f32, cone: f32, quality: f32) -> f32 {
     let phase = phi - age / core::f32::consts::TAU + 0.13 * x;
     let footprint = cone * (1.0 + 0.12 * age.abs());
@@ -143,7 +158,7 @@ fn turbulence(p: &Params, h: Vec4, cone: f32) -> f32 {
 const PEAK_SCALE: f32 = 17.651_384;
 
 // Newtonian zero-torque envelope used only by the cinematic disk.
-fn cinematic_flux(x: f32) -> f32 {
+pub(crate) fn cinematic_flux(x: f32) -> f32 {
     PEAK_SCALE * x * x * x * (1.0 - x.sqrt()).max(0.0)
 }
 
@@ -212,7 +227,8 @@ fn scientific_flux(r: f32, isco: f32, spin: f32) -> f32 {
 
 // Three broad film responses approximated at discrete Planck frequencies.
 // g^3 B_(nu/g)(T) = B_nu(g T); do NOT multiply this by another g^4.
-fn thermal(t: f32) -> Vec3 {
+#[cfg_attr(target_arch = "spirv", inline(never))]
+pub(crate) fn thermal(t: f32) -> Vec3 {
     let inv = core::f32::consts::LOG2_E / t.max(0.10);
     let red = 55.0 / ((4.02 * inv).exp2() - 1.0);
     let gold = 119.0 / ((5.50 * inv).exp2() - 1.0);
@@ -235,6 +251,11 @@ fn emission(p: &Params, h: Vec4, pixel: f32) -> Vec3 {
         return Vec3::splat(f * g2 * g2);
     }
 
+    photosphere(p, h, pixel)
+}
+
+pub(crate) fn photosphere(p: &Params, h: Vec4, pixel: f32) -> Vec3 {
+    let r = h.x;
     let f = cinematic_flux(p.disk.x / r);
 
     // Project a pixel cone onto the emitting plane, including foreshortening.
@@ -260,10 +281,12 @@ fn emission(p: &Params, h: Vec4, pixel: f32) -> Vec3 {
     thermal(temperature) * (radiance * window)
 }
 
-/// Fraction of the escaped sky visible through the first disk crossing.
-/// Only the cinematic photosphere thins out beyond the luminous disk.
+/// Fraction of the escaped sky transmitted by the volume or photosphere.
 #[inline]
 pub fn sky_transmission(p: &Params, hit: Vec4) -> f32 {
+    if p.disk.w > 2.5 {
+        return 1.0 - hit.w;
+    }
     if hit.x <= 0.0 || p.disk.w < 0.5 || p.disk.w > 1.5 {
         return 1.0;
     }
@@ -294,12 +317,18 @@ pub fn radiance_with_stars(p: &Params, uv: Vec2, hit: Vec4, back: Vec4, stars: V
     let tan = p.view.z;
     let pixel = (2.0 * tan / p.view.y) / (1.0 + tan * tan * uv.dot(uv)).sqrt();
     let mut color = Vec3::ZERO;
-    if p.disk.w > 0.5 && hit.x > 0.0 {
-        color = emission(p, hit, pixel);
+    if p.disk.w > 2.5 {
+        // The integrated source already includes foreground extinction.
+        color = hit.truncate();
+    } else {
+        if p.disk.w > 0.5 && hit.x > 0.0 {
+            color = emission(p, hit, pixel);
+        }
+        if back.w > 0.0 && p.disk.w > 1.5 {
+            color += emission(p, back, pixel);
+        }
     }
-    if back.w > 0.0 && p.disk.w > 1.5 {
-        color += emission(p, back, pixel);
-    } else if back.w == 0.0 {
+    if back.w == 0.0 {
         let transmission = sky_transmission(p, hit);
         if transmission > 0.0 {
             let mut sky = stars;
@@ -444,6 +473,24 @@ mod tests {
             radiance_with_stars(&p, Vec2::ZERO, Vec4::ZERO, sky, star),
             star
         );
+    }
+
+    #[test]
+    fn volume_transmits_only_the_escaped_background() {
+        let mut p = scene();
+        p.disk.w = 3.0;
+        let stars = Vec3::new(2.0, 1.0, 0.7);
+        let hit = Vec4::new(0.0, 0.5, 1.2, 0.75);
+        let sky = Vec4::new(-1.0, 0.0, 0.0, 0.0);
+        let shade = |h, b| radiance_with_stars(&p, Vec2::ZERO, h, b, stars);
+        let field = shade(Vec4::ZERO, sky);
+        assert!(field.cmpgt(stars).all());
+        assert_eq!(shade(hit, sky), hit.truncate() + field * 0.25);
+        for fate in [-1.0, -2.0] {
+            let back = Vec4::new(0.0, 0.0, 0.0, fate);
+            assert_eq!(shade(hit, back), hit.truncate());
+            assert_eq!(shade(Vec4::ZERO, back), Vec3::ZERO);
+        }
     }
 
     #[test]

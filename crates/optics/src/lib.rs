@@ -2,6 +2,8 @@
 
 pub mod catalog;
 pub mod light;
+pub mod lumen;
+mod plasma;
 pub mod transfer;
 
 pub use spirv_std::glam::{Vec2, Vec3, Vec4};
@@ -20,10 +22,24 @@ pub struct Params {
     pub hole: Vec4,
     /// Yaw and pitch in radians, azimuthal and outward velocities relative to the ZAMO.
     pub look: Vec4,
-    /// ISCO, outer radius, exposure multiplier, disk mode (off, opaque, thin).
+    /// ISCO, outer radius, exposure multiplier, disk mode (off, opaque, thin, volume).
     pub disk: Vec4,
     /// Scientific color flag, quality (fast, normal, high), pixel jitter in x and y.
     pub fx: Vec4,
+    /// Image basis (cos roll, sin roll), extinction multiplier and pressure scale height H/r.
+    pub lens: Vec4,
+    /// Radial envelope at r/rg = 2, 4, 8, 16, 32 and 64.
+    pub plasma: [Vec4; 6],
+}
+
+#[cfg(not(target_arch = "spirv"))]
+impl Params {
+    pub fn set_time(&mut self, time: f32) {
+        self.view.w = time;
+        if self.disk.w > 2.5 {
+            self.plasma = plasma::envelope(time);
+        }
+    }
 }
 
 #[cfg(not(target_arch = "spirv"))]
@@ -38,7 +54,10 @@ pub fn params(
     scientific: bool,
     quality: u32,
 ) -> Params {
-    Params {
+    // The scientific flux law is a surface measurement, not a volume emissivity.
+    let disk = if scientific && disk == 3 { 1 } else { disk };
+    let (sr, cr) = cam.roll.sin_cos();
+    let mut p = Params {
         view: Vec4::new(
             w as f32,
             h as f32,
@@ -64,7 +83,11 @@ pub fn params(
             disk as f32,
         ),
         fx: Vec4::new(if scientific { 1.0 } else { 0.0 }, quality as f32, 0.0, 0.0),
-    }
+        lens: Vec4::new(cr as f32, sr as f32, 1.0, 0.065),
+        plasma: [Vec4::ONE; 6],
+    };
+    p.set_time(time as f32);
+    p
 }
 
 /// Display sRGB for an aspect-corrected image-plane position, with +v pointing up.

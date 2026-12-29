@@ -89,6 +89,9 @@ struct View {
     /// Degrees above the inward sightline, applied before yaw.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = finite)]
     pitch: f64,
+    /// Degrees of image-plane rotation before pitch and yaw.
+    #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = finite)]
+    roll: f64,
     /// Azimuthal velocity in the ZAMO frame (units of c).
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true, value_parser = finite)]
     velocity: f64,
@@ -127,6 +130,7 @@ impl View {
             fov: self.fov.to_radians(),
             yaw: (self.yaw % 360.0).to_radians(),
             pitch: (self.pitch % 360.0).to_radians(),
+            roll: (self.roll % 360.0).to_radians(),
             velocity: self.velocity,
             radial: self.radial,
         })

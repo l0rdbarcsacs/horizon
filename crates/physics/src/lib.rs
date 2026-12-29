@@ -20,6 +20,9 @@ pub struct Camera {
     pub fov: f64,
     pub yaw: f64,
     pub pitch: f64,
+    /// Roll of the image basis from screen right toward screen up, before pitch and yaw.
+    #[serde(default)]
+    pub roll: f64,
     /// Azimuthal velocity in units of c, positive toward increasing φ.
     pub velocity: f64,
     /// Radial velocity in units of c, positive outward.
@@ -36,6 +39,7 @@ impl Default for Camera {
             fov: 0.84,
             yaw: 0.0,
             pitch: 0.0,
+            roll: 0.0,
             velocity: 0.0,
             radial: 0.0,
         }
@@ -55,6 +59,7 @@ impl Camera {
             && self.fov < PI
             && self.yaw.is_finite()
             && self.pitch.is_finite()
+            && self.roll.is_finite()
             && self.speed_squared() < 1.0
     }
 
@@ -139,8 +144,11 @@ pub fn direction(cam: &Camera, u: f64, v: f64) -> [f64; 3] {
     let (sin, cos) = (0.5 * cam.fov).sin_cos();
     let scale = u.abs().max(v.abs()).max(1.0).recip();
     let r = -cos * scale;
-    let theta = -v * scale * sin;
-    let phi = u * scale * sin;
+    let (sr, cr) = cam.roll.sin_cos();
+    let x = u * scale * sin;
+    let y = v * scale * sin;
+    let theta = -(x * sr + y * cr);
+    let phi = x * cr - y * sr;
     let norm = r.hypot(theta.hypot(phi));
     let (r, theta, phi) = (r / norm, theta / norm, phi / norm);
 
@@ -231,6 +239,30 @@ mod tests {
         assert!(!Camera {
             yaw: f64::NAN,
             ..cam
+        }
+        .is_valid());
+    }
+
+    #[test]
+    fn roll_rotates_the_image_basis_not_the_central_ray() {
+        let view = Camera {
+            yaw: 1.17,
+            pitch: -0.32,
+            ..Camera::default()
+        };
+        let banked = Camera {
+            roll: FRAC_PI_2,
+            ..view
+        };
+        for (u, v) in [(0.0, 0.0), (1.0, -0.85), (-1.5, 0.3)] {
+            let expected = direction(&view, -v, u);
+            for (a, b) in direction(&banked, u, v).into_iter().zip(expected) {
+                assert!((a - b).abs() < 1e-14);
+            }
+        }
+        assert!(!Camera {
+            roll: f64::NAN,
+            ..view
         }
         .is_valid());
     }

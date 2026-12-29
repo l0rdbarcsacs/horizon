@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use horizon_optics::{
     light::{radiance, tonemap},
-    params, sample,
+    sample,
     transfer::transfer,
     Params, Vec2, Vec4,
 };
@@ -13,7 +13,7 @@ use web_sys::{
 };
 
 use crate::{
-    gpu::{self, same_geometry},
+    gpu::{self, same_display, same_geometry, same_light, same_transfer_time},
     quality::{Device, Scaler, Viewport},
     state::State,
 };
@@ -145,17 +145,12 @@ impl Runtime {
             self.pending = false;
             return Ok(());
         }
-        let mut p = params(
-            &s.cam,
-            width as u32,
-            height as u32,
-            s.time,
-            s.exposure,
-            s.disk,
-            s.scientific,
-            s.quality,
-        );
-        let view = Viewport {
+        let mut p = s.optics(width as u32, height as u32);
+        let echoes = s.mode == "echoes";
+        let map = echoes && s.echo_view == 0;
+        // The flash moves on an overlay, not in the static observer sky.
+        let playback = s.playing && !echoes;
+        let mut view = Viewport {
             width: width as u32,
             height: height as u32,
             dpr: self.window.device_pixel_ratio(),
@@ -179,15 +174,26 @@ impl Runtime {
                 }
                 // Compare the optical inputs on the CSS grid, before adaptive
                 // sizing. A resolution change must not look like camera motion.
-                let changed = self
-                    .previous
-                    .replace(p)
-                    .is_some_and(|old| !same_geometry(&old, &p));
-                let (w, h) = self.scaler.size(view, quality, now_ms, changed, s.playing);
+                let previous = self.previous.replace(p);
+                let changed = previous.is_some_and(|old| !same_geometry(&old, &p));
+                // The opaque trajectory map covers the canvas. Prime just one
+                // observer preview for the switch to sky, keeping any better
+                // image already presented. Still service loss and timeouts.
+                if map {
+                    if !changed
+                        && previous.is_some_and(|old| same_light(&old, &p))
+                        && renderer.has_frame()
+                    {
+                        self.pending = false;
+                        return Ok(());
+                    }
+                    view.max_dimension = view.max_dimension.min(256);
+                }
+                let (w, h) = self.scaler.size(view, quality, now_ms, changed, playback);
                 p.view.x = w as f32;
                 p.view.y = h as f32;
                 resize(&self.canvas, w, h);
-                if let Err(reason) = renderer.draw(&p) {
+                if let Err(reason) = renderer.draw(&p, s.perf.gpu_sink()) {
                     FIRST_AVAILABLE.set(match engine {
                         Engine::WebGpu => Engine::WebGl,
                         _ => Engine::Cpu,
@@ -202,9 +208,11 @@ impl Runtime {
                 let (w, h) = view.cpu_size(quality);
                 p.view.x = w as f32;
                 p.view.y = h as f32;
-                let still = (!s.playing)
-                    .then(|| view.cpu_still_size(quality))
-                    .filter(|&size| size != (w, h));
+                if map && cpu.preview_ready(&p) {
+                    self.pending = false;
+                    return Ok(());
+                }
+                let still = (!playback && !map).then(|| view.cpu_still_size(quality));
                 self.pending = cpu.draw(&self.canvas, p, still)?;
             }
             Backend::Unavailable => self.pending = false,
@@ -269,6 +277,18 @@ impl Cpu {
         })
     }
 
+    fn preview_in_flight(&self) -> bool {
+        self.building && self.stride == self.first_stride && self.cursor != 0
+    }
+
+    fn preview_ready(&self, p: &Params) -> bool {
+        !self.preview_in_flight()
+            && self
+                .frozen
+                .as_ref()
+                .is_some_and(|old| same_geometry(old, p) && same_light(old, p))
+    }
+
     fn draw(
         &mut self,
         canvas: &HtmlCanvasElement,
@@ -276,8 +296,9 @@ impl Cpu {
         still: Option<(u32, u32)>,
     ) -> Result<bool, String> {
         let deadline = self.clock.now() + SLICE_MS;
-        let pending = self.draw_map(canvas, p, deadline)?;
-        let Some((w, h)) = still.filter(|_| !pending) else {
+        let pending = self.draw_map(canvas, p, deadline, still.is_some())?;
+        let playback_size = (p.view.x as u32, p.view.y as u32);
+        let Some((w, h)) = still.filter(|&size| !pending && size != playback_size) else {
             self.still = None;
             return Ok(pending);
         };
@@ -323,38 +344,45 @@ impl Cpu {
         canvas: &HtmlCanvasElement,
         p: Params,
         deadline: f64,
+        paused: bool,
     ) -> Result<bool, String> {
+        // On pause or seek, don't finish a long sweep of outdated plasma
+        // before showing the requested instant. Playback advances at sweep
+        // boundaries instead, even if every animation tick changes time.
         let changed = self
             .frozen
             .as_ref()
-            .is_none_or(|old| !same_geometry(old, &p));
+            .is_none_or(|old| !same_geometry(old, &p) || (paused && !same_transfer_time(old, &p)));
         // Finish the small preview even while dragging. Otherwise a stream of
         // camera events on slower devices can starve the display completely.
         let preview_in_flight =
-            self.building && self.stride == self.first_stride && self.cursor != 0;
+            self.preview_in_flight() && self.frozen.is_some_and(|old| old.disk.w == p.disk.w);
         if changed && !preview_in_flight {
             self.first_stride =
                 ((p.view.x * p.view.y / PREVIEW_RAYS).sqrt().round() as usize).max(1);
             self.stride = self.first_stride;
             self.cursor = 0;
             self.building = true;
-            self.disk_only = false;
-            self.map.clear();
         }
         if self.cursor == 0 {
-            if self.building {
-                self.rgba.clear();
-            } else {
+            if !self.building {
                 let previous = self.frozen.as_ref().expect("completed CPU frame");
                 if same_light(previous, &p) {
                     return Ok(false);
                 }
+                self.building = !same_transfer_time(previous, &p);
                 self.disk_only = same_display(previous, &p);
+            }
+            if self.building {
+                // Even rays that were transparent can acquire emission in
+                // the next volume epoch. Reuse allocation, not old hits.
+                self.disk_only = false;
+                self.map.clear();
+                self.rgba.clear();
             }
             self.frozen = Some(p);
         }
-        // One lighting epoch per sweep. Time, exposure and display mode never
-        // invalidate the map, including while its first sweep is in flight.
+        // Transfer and shading must see the same time for the whole sweep.
         let frame = self.frozen.expect("active CPU sweep");
         let (w, h) = (frame.view.x as usize, frame.view.y as usize);
         let cols = w.div_ceil(self.stride);
@@ -377,8 +405,7 @@ impl Cpu {
         loop {
             let end = (self.cursor + chunk).min(count);
             for i in self.cursor..end {
-                // Only disk emission evolves with coordinate time. Preserve
-                // the prior sky and shadow pixels when merely advancing time.
+                // Only plane relights can reuse the prior sky and shadow.
                 if self.disk_only && self.map[i].0.x == 0.0 && self.map[i].1.w <= 0.0 {
                     continue;
                 }
@@ -445,14 +472,6 @@ fn pixel(rgb: horizon_optics::Vec3) -> [u8; 4] {
         (rgb.z + 0.5) as u8,
         255,
     ]
-}
-
-fn same_display(a: &Params, b: &Params) -> bool {
-    a.disk.z == b.disk.z && a.fx.x == b.fx.x
-}
-
-fn same_light(a: &Params, b: &Params) -> bool {
-    same_display(a, b) && (a.disk.w == 0.0 || a.view.w == b.view.w)
 }
 
 fn upload(ctx: &CanvasRenderingContext2d, bytes: &[u8], width: usize) -> Result<(), String> {

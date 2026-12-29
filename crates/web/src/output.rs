@@ -16,6 +16,7 @@ pub struct Perf {
 
 #[derive(Default, Clone, Debug)]
 struct Capture {
+    gpu: crate::gpu::Sink,
     previous_ms: Option<f64>,
     next_update_ms: f64,
     samples: Samples,
@@ -26,6 +27,7 @@ struct Samples {
     elapsed_ms: f64,
     frame_ms: Vec<f64>,
     cpu_ms: Vec<f64>,
+    gpu_ms: Vec<f64>,
     // Adaptive resolution or a recovered device may change the target mid-run.
     targets: Vec<Target>,
 }
@@ -51,6 +53,7 @@ struct Stats {
     fps: f64,
     frame_ms: Percentiles,
     cpu_ms: Percentiles,
+    gpu_ms: Option<Percentiles>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -79,11 +82,18 @@ impl Samples {
         let mut scratch = self.frame_ms.clone();
         let frame_ms = Percentiles::sorted(&mut scratch);
         scratch.copy_from_slice(&self.cpu_ms);
+        let cpu_ms = Percentiles::sorted(&mut scratch);
+        let gpu_ms = (!self.gpu_ms.is_empty()).then(|| {
+            scratch.clear();
+            scratch.extend_from_slice(&self.gpu_ms);
+            Percentiles::sorted(&mut scratch)
+        });
         Stats {
             frames,
             fps: frames as f64 * 1000.0 / self.elapsed_ms,
             frame_ms,
-            cpu_ms: Percentiles::sorted(&mut scratch),
+            cpu_ms,
+            gpu_ms,
         }
     }
 
@@ -118,7 +128,18 @@ impl Samples {
             format_args!("Mean rate"),
             format_args!("{:.1} FPS", stats.fps),
         );
-        for (name, p) in [("Frame", &stats.frame_ms), ("CPU", &stats.cpu_ms)] {
+        if stats.gpu_ms.is_none() {
+            row(format_args!("GPU timing"), format_args!("Unavailable"));
+        } else {
+            row(
+                format_args!("GPU samples"),
+                format_args!("{}", self.gpu_ms.len()),
+            );
+        }
+        for (name, p) in [("Frame", &stats.frame_ms), ("CPU", &stats.cpu_ms)]
+            .into_iter()
+            .chain(stats.gpu_ms.as_ref().map(|p| ("GPU", p)))
+        {
             for (rank, ms) in [(50, p.p50), (95, p.p95), (99, p.p99)] {
                 row(format_args!("{name} p{rank}"), format_args!("{ms:.2} ms"));
             }
@@ -140,6 +161,10 @@ impl Samples {
 impl Perf {
     pub fn start(&mut self) {
         self.active = Some(Capture::default());
+    }
+
+    pub(crate) fn gpu_sink(&self) -> Option<&crate::gpu::Sink> {
+        self.active.as_ref().map(|capture| &capture.gpu)
     }
 
     pub fn running(&self) -> bool {
@@ -185,6 +210,9 @@ impl Perf {
         samples.elapsed_ms += dt;
         samples.frame_ms.push(dt);
         samples.cpu_ms.push(cpu_ms);
+        if let Some(ms) = capture.gpu.take() {
+            samples.gpu_ms.push(ms);
+        }
 
         if samples.elapsed_ms >= RUN_MS {
             let stats = samples.stats();
@@ -227,7 +255,7 @@ impl Perf {
                 html.push_str("<button type=\"button\" class=\"button\" data-action=\"json\">Export results as JSON</button>");
             }
         }
-        html.push_str("<p class=\"hint\">Frame times measure browser animation intervals. CPU times cover the draw call, not GPU execution. The slowest 1% of frames reach or exceed p99.</p></section>");
+        html.push_str("<p class=\"hint\">Frame measures browser intervals. CPU covers the draw call. GPU samples span the ray map through final display shading when the browser provides timestamps. The slowest 1% of frames reach or exceed p99.</p></section>");
         html
     }
 }

@@ -1,6 +1,8 @@
 #[cfg(target_arch = "wasm32")]
 mod controller;
 #[cfg(target_arch = "wasm32")]
+mod echoes;
+#[cfg(target_arch = "wasm32")]
 mod experiments;
 #[cfg(target_arch = "wasm32")]
 mod gpu;

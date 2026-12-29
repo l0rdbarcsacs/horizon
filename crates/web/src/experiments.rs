@@ -129,6 +129,9 @@ fn stage_aspect() -> f64 {
 }
 
 pub(crate) fn fit_flash(s: &mut State) {
+    if s.mode == "echoes" {
+        return crate::echoes::fit(s);
+    }
     if !s.auto_flash_fov || s.selected.is_some() {
         return;
     }
@@ -142,7 +145,9 @@ pub(crate) fn fit_flash(s: &mut State) {
 }
 
 pub fn duration(s: &State) -> f64 {
-    if s.mode == "experiments" && s.experiment == 1 {
+    if s.mode == "echoes" {
+        s.flash().b.travel + 1.5
+    } else if s.mode == "experiments" && s.experiment == 1 {
         (flash::solve().delay + FLASH_TAIL) / FLASH_RATE_SQUARED.sqrt()
     } else {
         120.0
@@ -757,8 +762,11 @@ fn project(c: &Camera, aspect: f64, angle: f64, bearing: f64) -> Option<(f64, f6
         return None;
     }
     let scale = depth * (0.5 * c.fov).tan();
-    let x = (right * cy - inward * sy) / (scale * aspect);
-    let y = (up * cp - ahead * sp) / scale;
+    let (sr, cr) = c.roll.sin_cos();
+    let u = right * cy - inward * sy;
+    let v = up * cp - ahead * sp;
+    let x = (u * cr + v * sr) / (scale * aspect);
+    let y = (v * cr - u * sr) / scale;
     (x.abs() <= 1.0 && y.abs() <= 1.0).then_some((50.0 * (1.0 + x), 50.0 * (1.0 - y)))
 }
 

@@ -66,6 +66,7 @@ struct Budget {
 struct Window {
     elapsed: f64,
     longest: f64,
+    short_intervals: u32,
     samples: u32,
 }
 
@@ -76,6 +77,7 @@ impl Window {
         // repeated slow submissions still count, however long they take.
         self.elapsed += dt;
         self.longest = self.longest.max(dt);
+        self.short_intervals += u32::from(dt < 18.0);
         self.samples += 1;
         let elapsed = self.elapsed - self.longest;
         if elapsed < 550.0 || self.samples < 5 {
@@ -84,8 +86,16 @@ impl Window {
         let mean = elapsed / f64::from(self.samples - 1);
         // A steady 30 Hz display alone is not evidence of overload. Demand
         // sustained headroom before probing upward, especially after a miss.
-        if mean > 35.0 {
-            budget.ceiling = Some(pixels * if mean > 70.0 { 0.5 } else { 0.74 });
+        let skipping_vsync = self.short_intervals >= 3 && mean > 19.0;
+        if mean > 35.0 || skipping_vsync {
+            let factor = if mean > 70.0 {
+                0.5
+            } else if mean > 23.0 {
+                0.74
+            } else {
+                0.86
+            };
+            budget.ceiling = Some(pixels * factor);
             budget.raise_after = now + 5_000.0;
         } else if elapsed < 2_400.0 {
             return;
@@ -177,10 +187,11 @@ impl Scaler {
         let (cap, floor): (f64, f64) = match (self.device, phase) {
             (_, Phase::Probe) => (16_000., 0.),
             (Device::Software, Phase::Motion) => ([32_000., 56_000., 84_000.][quality], 16_000.),
-            (Device::Software, Phase::Playback) => {
-                ([80_000., 160_000., 260_000.][quality], 48_000.)
-            }
-            (Device::Software, Phase::Paused) => ([140_000., 280_000., 480_000.][quality], 0.),
+            (Device::Software, Phase::Playback) => (
+                [80_000., 196_000., 320_000.][quality],
+                (css * 0.4).min([48_000., 128_000., 180_000.][quality]),
+            ),
+            (Device::Software, Phase::Paused) => ([180_000., 420_000., 800_000.][quality], 0.),
             (Device::Touch, Phase::Motion) => (
                 [420_000., 820_000., 1_250_000.][quality],
                 (css * 0.5).min(220_000.),
@@ -304,6 +315,20 @@ mod tests {
             assert!(w > retina.cpu_size(quality).0);
             assert!(w * h <= 2560 * 1440);
         }
+    }
+
+    #[test]
+    fn repeated_missed_vsyncs_reduce_playback_but_not_still_resolution() {
+        let mut s = Scaler::new(Device::Desktop);
+        let full = s.size(STAGE, 1, 0., false, true);
+        let mut playing = full;
+        let mut now = 0.;
+        for n in 1..=32 {
+            now += if n % 3 == 0 { 1000. / 30. } else { 1000. / 60. };
+            playing = s.size(STAGE, 1, now, false, true);
+        }
+        assert!(playing.0 < full.0);
+        assert_eq!(s.size(STAGE, 1, now + 20., false, false), full);
     }
 
     #[test]

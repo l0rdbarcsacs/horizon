@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0d0e10">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Explore a black hole from a moving observer’s frame. Trace individual light rays, compare clocks and run gravitational lensing experiments in Horizon.">
+  <meta name="description" content="Fly around a black hole, trace individual rays and see why one flash can arrive twice. Compare light paths and observer clocks in Horizon.">
   <title>Horizon · Relativistic black hole simulator</title>
   <link rel="icon" type="image/svg+xml" href="static/mark.svg">
   <link rel="preload" href="static/space.woff2" as="font" type="font/woff2" crossorigin>
@@ -22,6 +22,10 @@
         <button type="button" data-action="mode" data-value="flight">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 18-7-7 18-2.8-8.2L3 10Zm8.2 2.8L16 8M3 17l3-3m1 7 3-3"/></svg>
           Flight
+        </button>
+        <button type="button" data-action="mode" data-value="echoes" title="One flash, two arrivals">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 11C9 1 17 4 20 11M4.5 13c6 8 10 10 15.5 0"/><circle cx="3.5" cy="12" r="1.6"/><circle cx="20.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="2.7"/></svg>
+          Echoes
         </button>
         <button type="button" data-action="mode" data-value="lab">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M2 5c10 0 14 0 20 6M2 19c10 0 14 0 20-6M2 12h3m14 0h3"/></svg>
@@ -48,15 +52,15 @@
         <button type="button" data-action="help" class="icon-button" title="Help and keyboard controls" aria-label="Help and keyboard controls" aria-haspopup="dialog" aria-controls="help-dialog">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.25"/><path d="M9.2 9a2.8 2.8 0 1 1 4.3 2.4c-1.1.7-1.5 1.1-1.5 2.3M12 17v-.3"/></svg>
         </button>
-        <button type="button" data-action="share" class="icon-button" title="Copy a link to this view" aria-label="Share this view">
+        <button type="button" data-action="share" class="icon-button" title="Copy a link to this view" aria-label="Share this view by copying a link">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.25" cy="12" r="2.7"/><circle cx="18.5" cy="5" r="2.7"/><circle cx="18.5" cy="19" r="2.7"/><path d="m7.65 10.7 8.45-4.4m-8.45 7 8.45 4.4"/></svg>
         </button>
         <button type="button" data-action="export" class="export-button" title="Export an image or data" aria-label="Export" aria-haspopup="dialog" aria-controls="export-dialog">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>Export</span>
         </button>
-        <button type="button" data-action="panel" id="panel-toggle" aria-controls="panel" aria-expanded="false" title="Toggle simulation controls">
+        <button type="button" data-action="panel" id="panel-toggle" aria-controls="panel" aria-expanded="false" aria-keyshortcuts="C" title="Toggle simulation controls (C)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.25"/><circle cx="15" cy="17" r="2.25"/></svg>
-          <span class="open-label">Controls</span><span class="close-label">Close</span>
+          <span>Controls</span><kbd aria-hidden="true">C</kbd>
         </button>
       </div>
     </header>
@@ -65,32 +69,74 @@
       <img class="poster" src="static/preview.webp" alt="" fetchpriority="high">
       <canvas id="sky" tabindex="0" aria-describedby="stage-help" aria-label="Simulated view of light bent by a black hole">The black hole and its surroundings are rendered on a canvas. The instrument panel provides numerical readings.</canvas>
       <div id="overlay" aria-hidden="true" inert></div>
-      <p class="sr-only" id="stage-help">Drag to orbit, pinch or scroll to zoom. Tap the image to inspect a ray, or press Enter to inspect the center. Use the arrow keys to look around, Space to pause or resume and F to toggle focus view.</p>
-      <button type="button" data-action="views" class="views-button" aria-haspopup="dialog" aria-controls="views-dialog" title="Choose a starting view">
-        <img src="static/preview.webp" width="44" height="26" alt="">
-        Views
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
-      </button>
-      <button type="button" data-action="focus" id="focus" aria-keyshortcuts="F" title="Toggle focus view (F)">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-          <path class="expand" d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>
-          <path class="restore" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
-        </svg>
-        <span class="expand">Focus</span><span class="restore">Exit focus</span>
-      </button>
-      <div class="hud">
-        <div class="telemetry">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9.5"/>
-            <path d="M3.2 8.5H14M10.6 2.6 16 12m3.4-5.9L14 15.5m6.8 0H10m3.4 5.9L8 12m-3.4 5.9L10 8.5"/>
-          </svg>
-          <span id="readout"></span>
-          <span id="engine"></span>
-        </div>
+      <div id="echo-stage"></div>
+      <p class="sr-only" id="stage-help">In Flight, drag to orbit or look around. Pinch or scroll to zoom. Tap a point or press Enter to inspect the center ray. In Echoes, drag to rotate the paths. Press C for controls, Space for playback, F for focus view and Escape to leave focus.</p>
+
+      <div class="stage-tools">
+        <button type="button" data-action="views" class="views-button" aria-haspopup="dialog" aria-controls="views-dialog" title="Choose a starting view">
+          <img src="static/preview.webp" width="44" height="26" alt="">
+          Views
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
+        </button>
+        <button type="button" class="flight-toggle" data-action="set" data-key="free" data-value="1" aria-controls="flight-pad" title="Fly independently of the orbit">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 21l9-5 9 5ZM12 16v-6"/></svg>
+          Free flight
+        </button>
+        <button type="button" class="flight-toggle" data-action="set" data-key="free" data-value="0" aria-controls="flight-pad" title="Return to orbit controls">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.1"/><ellipse cx="12" cy="12" rx="11" ry="6" transform="rotate(-32 12 12)"/></svg>
+          Orbit
+        </button>
         <button type="button" id="inspect" data-action="inspect" title="Inspect a light ray in the image">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.4"/><path d="M12 1v6m0 10v6M1 12h6m10 0h6"/><circle cx="12" cy="12" r=".8" fill="currentColor" stroke="none"/></svg>
-          <span>Inspect<span class="ray-label"> ray</span></span>
+          <span>Inspect ray</span>
         </button>
+        <button type="button" data-action="focus" id="focus" aria-keyshortcuts="F" title="Toggle focus view (F)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path class="expand" d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>
+            <path class="restore" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
+          </svg>
+          <span class="expand">Focus</span><span class="restore">Exit focus</span>
+          <kbd class="expand" aria-hidden="true">F</kbd>
+        </button>
+      </div>
+
+      <div class="hud">
+        <div class="telemetry">
+          <span id="readout"></span>
+          <span id="attitude"></span>
+          <span id="engine"></span>
+        </div>
+        <div class="flight-guide" aria-hidden="true">Drag to orbit<span class="wheel">Scroll to zoom</span><span class="pinch">Pinch to zoom</span></div>
+        <div id="flight-pad" role="group" aria-label="Free flight. Hold a control to move. Drag the sky to look around.">
+          <div class="thrust-bank" role="group" aria-label="Move">
+            <button type="button" data-thrust="KeyW" aria-keyshortcuts="W" aria-label="Move forward" title="Forward (W)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 7-7 7 7M5 19l7-7 7 7"/></svg><span>W</span><small>Fwd</small>
+            </button>
+            <button type="button" data-thrust="KeyA" aria-keyshortcuts="A" aria-label="Strafe left" title="Strafe left (A)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span>A</span><small>Left</small>
+            </button>
+            <button type="button" data-thrust="KeyS" aria-keyshortcuts="S" aria-label="Move backward" title="Backward (S)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 7 7 7-7M5 12l7 7 7-7"/></svg><span>S</span><small>Back</small>
+            </button>
+            <button type="button" data-thrust="KeyD" aria-keyshortcuts="D" aria-label="Strafe right" title="Strafe right (D)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg><span>D</span><small>Right</small>
+            </button>
+          </div>
+          <div class="thrust-bank" role="group" aria-label="Rise, descend and roll">
+            <button type="button" data-thrust="KeyR" aria-keyshortcuts="R" aria-label="Move up" title="Move up (R)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg><span>R</span><small>Up</small>
+            </button>
+            <button type="button" data-thrust="KeyQ" aria-keyshortcuts="Q" aria-label="Roll left" title="Roll left (Q)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v7h7M3 12a9 9 0 0 1 17 0 9 9 0 0 1-1 8"/></svg><span>Q</span><small>Roll</small>
+            </button>
+            <button type="button" data-thrust="KeyV" aria-keyshortcuts="V" aria-label="Move down" title="Move down (V)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg><span>V</span><small>Down</small>
+            </button>
+            <button type="button" data-thrust="KeyE" aria-keyshortcuts="E" aria-label="Roll right" title="Roll right (E)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 5v7h-7M21 12a9 9 0 0 0-17 0 9 9 0 0 0 1 8"/></svg><span>E</span><small>Roll</small>
+            </button>
+          </div>
+        </div>
       </div>
     </main>
 
@@ -98,7 +144,7 @@
 
     <footer class="transport" aria-label="Playback and time">
       <div class="playback">
-        <button type="button" data-action="play" id="play" class="icon-button" title="Play or pause (Space)" aria-label="Pause">
+        <button type="button" data-action="play" id="play" class="icon-button" title="Play or pause (Space)" aria-label="Pause" aria-keyshortcuts="Space">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
             <path class="pause-icon" d="M6 4h4v16H6zm8 0h4v16h-4z"/>
             <path class="play-icon" d="m6 3 14 9-14 9Z"/>
@@ -186,24 +232,33 @@
         </button>
       </header>
       <div class="dialog-content">
-        <p>Drag the image to orbit the black hole. Pinch or use the mouse wheel to zoom. Tap a point to pause and trace the light reaching you from that direction.</p>
+        <p>In <strong>Flight</strong>, drag to orbit the black hole. Pinch or scroll to zoom. Tap a point to pause and trace the light reaching you from that direction.</p>
+        <h3>Free flight</h3>
+        <p>Choose <strong>Free flight</strong> to leave orbit. Drag to turn, then hold a direction button or key to move, even while paused. This moves the camera, not the gas. Choose <strong>Orbit</strong> to circle the hole again.</p>
         <dl class="keymap">
-          <div><dt>Approach / recede</dt><dd><kbd>W</kbd><kbd>S</kbd></dd></div>
-          <div><dt>Orbit left / right</dt><dd><kbd>A</kbd><kbd>D</kbd></dd></div>
+          <div><dt>Forward / back</dt><dd><kbd>W</kbd><kbd>S</kbd></dd></div>
+          <div><dt>Orbit or strafe left / right</dt><dd><kbd>A</kbd><kbd>D</kbd></dd></div>
+          <div><dt>Rise / descend in free flight</dt><dd><kbd>R</kbd><kbd>V</kbd></dd></div>
+          <div><dt>Roll left / right in free flight</dt><dd><kbd>Q</kbd><kbd>E</kbd></dd></div>
           <div><dt>Look around</dt><dd><kbd>Arrow keys</kbd></dd></div>
           <div><dt>Zoom in / out</dt><dd><kbd>+</kbd><kbd>−</kbd></dd></div>
           <div><dt>Play / pause</dt><dd><kbd>Space</kbd></dd></div>
+          <div><dt>Show / hide controls</dt><dd><kbd>C</kbd></dd></div>
           <div><dt>Toggle focus view</dt><dd><kbd>F</kbd></dd></div>
-          <div><dt>Exit focus view</dt><dd><kbd>Esc</kbd></dd></div>
-          <div><dt>Inspect center of focused view</dt><dd><kbd>Enter</kbd></dd></div>
+          <div><dt>Exit focus or close a dialog</dt><dd><kbd>Esc</kbd></dd></div>
+          <div><dt>Inspect the center ray</dt><dd><kbd>Enter</kbd></dd></div>
         </dl>
+        <h3>One flash, two arrivals</h3>
+        <p>In <strong>Echoes</strong>, send a flash and drag the map to see how two paths bend around the hole. Switch to the observer’s sky to see where each image appears. Jump to either arrival or scrub the timeline to compare them.</p>
+        <p>Change the source angle in <strong>Controls</strong> to alter the paths. Changing the mass rescales the delay in seconds without changing the map.</p>
         <h3>Reading the image</h3>
         <p>The dark shadow marks directions where light cannot escape. Gravity bends light from the far side of the disk into arcs above and below the hole. Motion shifts the light’s frequency and changes its brightness.</p>
         <h3>Comparing clocks</h3>
         <p>Coordinate time uses <var>t</var><sub>g</sub> = GM/c³. Proper time is what a clock moving with the observer measures. Both gravity and motion affect how fast it ticks.</p>
-        <p>Use <strong>Lab</strong> to study individual rays or <strong>Experiments</strong> to compare light paths in a preset scene. Share copies a link to the view.</p>
+        <p>Use <strong>Lab</strong> to study individual rays or <strong>Experiments</strong> to compare light paths in a preset scene. <strong>Share</strong> copies a link to your current view and simulation time.</p>
         <h3>Source and star data</h3>
         <p><a href="https://github.com/l0rdbarcsacs/horizon" target="_blank" rel="noopener noreferrer">Horizon source code on GitHub<span class="sr-only"> (opens in a new tab)</span></a></p>
+        <p>Volume uses normalized radial profiles adapted from <a href="https://doi.org/10.5281/zenodo.14793884" target="_blank" rel="noopener noreferrer">Salas et al. (2025), MAD2TC</a>, licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>. The flow between samples is modeled, not an observation.</p>
         <p>Horizon’s star atlas is adapted from the <a href="https://github.com/astronexus/HYG-Database/tree/main/hyg" target="_blank" rel="noopener noreferrer">HYG Star Database v4.1<span class="sr-only"> (opens in a new tab)</span></a> by David Nash / Astronexus. Both the catalog and the atlas are licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0<span class="sr-only"> (opens in a new tab)</span></a>.</p>
       </div>
     </dialog>
@@ -216,8 +271,9 @@
         </button>
       </header>
       <div class="dialog-content">
-        <p>Images contain the simulation without the controls. Pause first to pick a specific moment.</p>
-        <div class="export-options">
+        <p class="raster-only">Images contain the simulation without the controls. Pause first to pick a specific moment.</p>
+        <p class="echo-only">JSON and CSV include both light paths. <span class="sky-only">Switch to the map to save the diagram as an SVG.</span></p>
+        <div class="export-options raster-only">
           <label>Image size
             <select id="export-size">
               <option value="canvas" selected>Display size</option>
@@ -233,14 +289,17 @@
             </select>
           </label>
         </div>
-        <p class="hint">HD and 4K scale the longest edge. More samples smooth edges but take longer to render.</p>
+        <p class="hint raster-only">HD and 4K scale the longest edge. More samples smooth edges but take longer to render.</p>
         <div class="formats">
-          <button type="button" data-action="png" autofocus><strong>PNG</strong><span>Display image</span></button>
-          <button type="button" data-action="exr"><strong>EXR</strong><span>Linear HDR image</span></button>
+          <button type="button" data-action="png" autofocus>
+            <strong class="raster-only">PNG</strong><span class="raster-only">Display image</span>
+            <strong class="echo-only" aria-hidden="true">SVG</strong><span class="echo-only">Download diagram<span class="sr-only"> (SVG)</span></span>
+          </button>
+          <button type="button" data-action="exr" class="raster-only"><strong>EXR</strong><span>Linear HDR image</span></button>
           <button type="button" data-action="json"><strong>JSON</strong><span>Simulation state</span></button>
-          <button type="button" data-action="csv"><strong>CSV</strong><span>Ray samples</span></button>
+          <button type="button" data-action="csv"><strong>CSV</strong><span class="raster-only">Ray samples</span><span class="echo-only">Both light paths</span></button>
         </div>
-        <p class="hint">Inspect a ray before exporting its path as CSV.</p>
+        <p class="hint raster-only">Inspect a ray before exporting its path as CSV.</p>
       </div>
     </dialog>
   </div>

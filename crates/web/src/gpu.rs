@@ -1,4 +1,6 @@
 mod post;
+mod timing;
+pub(crate) use timing::Sink;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -23,6 +25,7 @@ pub struct Renderer {
     device: gpu::Device,
     queue: gpu::Queue,
     gl: Option<WebGl2RenderingContext>,
+    timer: std::cell::OnceCell<Option<timing::Timer>>,
     failure: Arc<OnceLock<String>>,
     _events: DeviceEvents,
     software_busy: Option<Arc<AtomicBool>>,
@@ -31,7 +34,7 @@ pub struct Renderer {
     uniform: gpu::Buffer,
     stars: TextureView,
     map: Transfer,
-    shade: Kernel,
+    shade: Option<Kernel>,
     accumulate: Kernel,
     reduce: Kernel,
     resolve: Kernel,
@@ -320,6 +323,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
     let (device, queue) = adapter
         .request_device(&gpu::DeviceDescriptor {
             label: Some("HORIZON"),
+            required_features: adapter.features() & gpu::Features::TIMESTAMP_QUERY,
             required_limits: required_limits.using_alignment(limits),
             ..Default::default()
         })
@@ -393,7 +397,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
         texture_binding(5),
     ];
     let compute = if can_compute {
-        compute_transfer(&device).await
+        compute_transfer(&device, software).await
     } else {
         None
     };
@@ -403,14 +407,20 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
             kernel: Kernel::new(
                 &device,
                 &shader,
-                "map",
+                if software_resolve.is_some() {
+                    "map_software"
+                } else {
+                    "map"
+                },
                 &bindings[..1],
                 [fragment_format; 2],
             ),
             format: fragment_format,
         },
     };
-    let shade = Kernel::new(&device, &shader, "shade", &bindings[..4], [HISTORY]);
+    let shade = software_resolve
+        .is_none()
+        .then(|| Kernel::new(&device, &shader, "shade", &bindings[..4], [HISTORY]));
     let accumulate = Kernel::new(&device, &shader, "accumulate", &bindings[..5], [HISTORY]);
     let reduce = Kernel::new(&device, &shader, "reduce", &bindings[..2], [HISTORY]);
     let resolve = Kernel::new(&device, &shader, "resolve", &bindings, [format]);
@@ -422,6 +432,7 @@ pub async fn new(canvas: HtmlCanvasElement, webgl: bool) -> Result<Renderer, Str
         gl,
         failure,
         _events: events,
+        timer: std::cell::OnceCell::new(),
         software_busy: software.then(|| Arc::new(AtomicBool::new(false))),
         software_resolve,
         max_dimension,
@@ -456,7 +467,10 @@ fn uniform_binding(visibility: gpu::ShaderStages) -> gpu::BindGroupLayoutEntry {
     }
 }
 
-async fn compute_transfer(device: &gpu::Device) -> Option<Kernel<gpu::ComputePipeline>> {
+async fn compute_transfer(
+    device: &gpu::Device,
+    software: bool,
+) -> Option<Kernel<gpu::ComputePipeline>> {
     // Isolate the optional shader from the enclosing, mandatory render scope.
     device.push_error_scope(gpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(gpu::include_wgsl!("transfer.wgsl"));
@@ -470,7 +484,11 @@ async fn compute_transfer(device: &gpu::Device) -> Option<Kernel<gpu::ComputePip
         },
         count: None,
     };
-    let entry = "transfer_compute";
+    let entry = if software {
+        "transfer_software"
+    } else {
+        "transfer_compute"
+    };
     let (layout, pipeline_layout) = layouts(
         device,
         entry,
@@ -603,9 +621,11 @@ impl Kernel {
         encoder: &mut gpu::CommandEncoder,
         group: &gpu::BindGroup,
         targets: [&TextureView; N],
+        timestamp_writes: Option<gpu::RenderPassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
             color_attachments: &targets.map(attachment),
+            timestamp_writes,
             ..Default::default()
         });
         pass.set_pipeline(&self.pipeline);
@@ -642,12 +662,27 @@ pub(crate) fn same_geometry(a: &Params, b: &Params) -> bool {
     a.view.truncate() == b.view.truncate()
         && a.hole == b.hole
         && a.look == b.look
+        && a.lens == b.lens
         && a.disk.x == b.disk.x
         && a.disk.y == b.disk.y
         && a.disk.w == b.disk.w
         && a.fx.y == b.fx.y
         && a.fx.z == b.fx.z
         && a.fx.w == b.fx.w
+}
+
+// Compare these only after matching geometry. A plane map stores crossings
+// for later relighting; a volume map already contains the retarded emission.
+pub(super) fn same_transfer_time(a: &Params, b: &Params) -> bool {
+    a.disk.w <= 2.5 || a.view.w == b.view.w
+}
+
+pub(super) fn same_display(a: &Params, b: &Params) -> bool {
+    a.disk.z == b.disk.z && a.fx.x == b.fx.x
+}
+
+pub(super) fn same_light(a: &Params, b: &Params) -> bool {
+    same_display(a, b) && (a.disk.w == 0.0 || a.view.w == b.view.w)
 }
 
 // Each seed contributes a quartet of quarter-turns around the center ray.
@@ -724,6 +759,10 @@ impl Renderer {
         }
     }
 
+    pub(super) fn has_frame(&self) -> bool {
+        self.previous.is_some() && self.check_device().is_ok()
+    }
+
     pub fn needs_frame(&self) -> bool {
         self.previous
             .as_ref()
@@ -779,15 +818,31 @@ impl Renderer {
                 kernel.bind(&self.device, [uniform]),
             ),
         };
-        let shade_group = self.shade.bind(
-            &self.device,
-            [
-                self.uniform.as_entire_binding(),
-                BindingResource::TextureView(&rays[0]),
-                BindingResource::TextureView(&rays[1]),
-                BindingResource::TextureView(&self.stars),
-            ],
-        );
+        let uniform = self.uniform.as_entire_binding();
+        let shade_group = if let Some(shade) = &self.shade {
+            shade.bind(
+                &self.device,
+                [
+                    uniform,
+                    BindingResource::TextureView(&rays[0]),
+                    BindingResource::TextureView(&rays[1]),
+                    BindingResource::TextureView(&self.stars),
+                ],
+            )
+        } else {
+            // The unjittered sample starts a new history, so the previous
+            // history binding is unused. Alias a read-only input for that slot.
+            self.accumulate.bind(
+                &self.device,
+                [
+                    uniform,
+                    BindingResource::TextureView(&rays[0]),
+                    BindingResource::TextureView(&rays[1]),
+                    BindingResource::TextureView(&self.stars),
+                    BindingResource::TextureView(&rays[1]),
+                ],
+            )
+        };
         self.targets = Some(Targets {
             rays,
             map_group,
@@ -797,7 +852,7 @@ impl Renderer {
         self.check_device()
     }
 
-    pub fn draw(&mut self, p: &Params) -> Result<(), String> {
+    pub fn draw(&mut self, p: &Params, measure: Option<&Sink>) -> Result<(), String> {
         self.check_device()?;
         let (width, height) = (p.view.x as u32, p.view.y as u32);
         if width == 0 || height == 0 {
@@ -806,10 +861,8 @@ impl Renderer {
         if self.targets.is_none() || (width, height) != (self.config.width, self.config.height) {
             self.resize(width, height)?;
         }
-        let still = self
-            .previous
-            .as_ref()
-            .is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(p));
+        let previous = self.previous.as_ref().filter(|old| same_geometry(old, p));
+        let still = previous.is_some_and(|old| same_light(old, p));
         if still && !self.needs_frame() {
             return Ok(());
         }
@@ -837,33 +890,60 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
 
-        // The previous map is off-center after the second accumulated sample.
-        // Restore it just once on resume; advancing disk time only needs shading.
+        // Jitter moves the map off-center. On resume restore the center ray,
+        // then reuse it only while the transfer itself is time-independent.
         let rays = &targets.rays;
-        if sample != 0
+        let trace = sample != 0
             || self.samples > 1
-            || self
-                .previous
-                .as_ref()
-                .is_none_or(|old| !same_geometry(old, p))
-        {
+            || previous.is_none_or(|old| !same_transfer_time(old, p));
+        // Compare like with like: sample only frames with a fresh geodesic pass.
+        let timer = measure.filter(|_| trace).and_then(|sink| {
+            let timer = self
+                .timer
+                .get_or_init(|| timing::Timer::new(&self.device, self.gl.as_ref()))
+                .as_ref()?;
+            timer.ready().then_some((timer, sink))
+        });
+        let queries = timer.and_then(|(timer, _)| timer.timestamps());
+        if trace {
             match &self.map {
                 Transfer::Compute(kernel) => {
                     let mut pass = encoder.begin_compute_pass(&gpu::ComputePassDescriptor {
                         label: Some("Transfer map"),
-                        timestamp_writes: None,
+                        timestamp_writes: queries.map(|query_set| {
+                            gpu::ComputePassTimestampWrites {
+                                query_set,
+                                beginning_of_pass_write_index: Some(0),
+                                end_of_pass_write_index: None,
+                            }
+                        }),
                     });
                     pass.set_pipeline(&kernel.pipeline);
                     pass.set_bind_group(0, &targets.map_group, &[]);
                     pass.dispatch_workgroups(width.div_ceil(TILE), height.div_ceil(TILE), 1);
                 }
                 Transfer::Fragment { kernel, .. } => {
-                    kernel.run(&mut encoder, &targets.map_group, [&rays[0], &rays[1]]);
+                    kernel.run(
+                        &mut encoder,
+                        &targets.map_group,
+                        [&rays[0], &rays[1]],
+                        queries.map(|query_set| gpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: None,
+                        }),
+                    );
                 }
             }
         }
-        self.render_scene(&mut encoder, targets, &display, &params, sample);
+        self.render_scene(&mut encoder, targets, &display, &params, sample, queries);
+        if let Some((timer, _)) = timer {
+            timer.resolve(&mut encoder);
+        }
         self.queue.submit([encoder.finish()]);
+        if let Some((timer, sink)) = timer {
+            timer.collect(&self.queue, sink);
+        }
         if let Some(busy) = &self.software_busy {
             busy.store(true, Ordering::Relaxed);
             let busy = Arc::downgrade(busy);

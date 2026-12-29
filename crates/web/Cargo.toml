@@ -33,5 +33,5 @@ features = [
     "HtmlElement", "HtmlAnchorElement", "HtmlDialogElement", "HtmlInputElement", "HtmlSelectElement",
     "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent",
     "Blob", "BlobPropertyBag", "Clipboard",
-    "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "WebGl2RenderingContext",
+    "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "WebGl2RenderingContext", "WebGlQuery",
 ]

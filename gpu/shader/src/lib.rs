@@ -1,12 +1,14 @@
 #![cfg_attr(target_arch = "spirv", no_std)]
 
 #[cfg(not(feature = "compute"))]
+use horizon_optics::transfer::transfer;
+#[cfg(not(feature = "compute"))]
 use horizon_optics::{
     catalog,
     light::{radiance_with_stars, sky_transmission, tonemap},
     Vec3,
 };
-use horizon_optics::{transfer::transfer, Params, Vec2, Vec4};
+use horizon_optics::{transfer::integrate, Params, Vec2, Vec4};
 #[cfg(feature = "compute")]
 use spirv_std::glam::UVec3;
 #[cfg(not(feature = "compute"))]
@@ -43,13 +45,34 @@ pub fn transfer_compute(
     #[spirv(descriptor_set = 0, binding = 1)] hits: &TransferImage,
     #[spirv(descriptor_set = 0, binding = 2)] backs: &TransferImage,
 ) {
+    compute::<false>(id, p, hits, backs);
+}
+
+#[cfg(feature = "compute")]
+#[spirv(compute(threads(8, 8, 1)))]
+pub fn transfer_software(
+    #[spirv(global_invocation_id)] id: UVec3,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] p: &Params,
+    #[spirv(descriptor_set = 0, binding = 1)] hits: &TransferImage,
+    #[spirv(descriptor_set = 0, binding = 2)] backs: &TransferImage,
+) {
+    compute::<true>(id, p, hits, backs);
+}
+
+#[cfg(feature = "compute")]
+fn compute<const COMPACT: bool>(
+    id: UVec3,
+    p: &Params,
+    hits: &TransferImage,
+    backs: &TransferImage,
+) {
     let x = id.x as f32;
     let y = id.y as f32;
     if x >= p.view.x || y >= p.view.y {
         return;
     }
     let pixel = Vec4::new(x + 0.5, y + 0.5, 0.0, 1.0);
-    let (hit, back) = transfer(p, sight(p, pixel));
+    let (hit, back) = integrate::<COMPACT>(p, sight(p, pixel));
     let at = IVec2::new(id.x as i32, id.y as i32);
     // SAFETY: The two disjoint RGBA32F outputs have extent p.view.xy. Each
     // invocation of the 2D dispatch owns one in-bounds texel in each image.
@@ -68,6 +91,17 @@ pub fn map(
     back: &mut Vec4,
 ) {
     (*hit, *back) = transfer(p, sight(p, pixel));
+}
+
+#[cfg(not(feature = "compute"))]
+#[spirv(fragment)]
+pub fn map_software(
+    #[spirv(frag_coord)] pixel: Vec4,
+    #[spirv(uniform, descriptor_set = 0, binding = 0)] p: &Params,
+    hit: &mut Vec4,
+    back: &mut Vec4,
+) {
+    (*hit, *back) = integrate::<true>(p, sight(p, pixel));
 }
 
 #[cfg(not(feature = "compute"))]
@@ -180,11 +214,17 @@ pub fn accumulate(
     history: &mut Vec4,
 ) {
     let at = texel(pixel);
-    let old = previous.fetch(at);
-    let count = old.w + 1.0;
     let current = sample(p, sight(p, pixel), hits.fetch(at), backs.fetch(at), catalog);
-    let mean = old.truncate() + (current - old.truncate()) / count;
-    *history = mean.extend(count);
+    // Software devices start with the center sample, without compiling the
+    // second copy of the Kerr integrator in the live edge-refinement pass.
+    *history = if p.fx.z == 0.0 && p.fx.w == 0.0 {
+        current.extend(1.0)
+    } else {
+        let old = previous.fetch(at);
+        let count = old.w + 1.0;
+        let mean = old.truncate() + (current - old.truncate()) / count;
+        mean.extend(count)
+    };
 }
 
 #[cfg(not(feature = "compute"))]
