@@ -126,6 +126,48 @@ fn cubic(t: f64) -> [f64; 4] {
     ]
 }
 
+// Precompute the reciprocal Lagrange denominators for a nonuniform window.
+const fn spin_window(nodes: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let [a, b, c, d] = nodes;
+    let scales = [
+        1.0 / ((a - b) * (a - c) * (a - d)),
+        1.0 / ((b - a) * (b - c) * (b - d)),
+        1.0 / ((c - a) * (c - b) * (c - d)),
+        1.0 / ((d - a) * (d - b) * (d - c)),
+    ];
+    (nodes, scales)
+}
+
+#[inline]
+fn spin_stencil(spin: f64) -> (usize, [f64; 4]) {
+    let index = if spin <= 0.6 {
+        6.0 + spin * (1.0 / 0.15)
+    } else {
+        10.0 + (spin - 0.6) * (1.0 / 0.075)
+    };
+    let s = (index as usize).min(SPINS - 2);
+    let s0 = s.saturating_sub(1).min(SPINS - 4);
+    let t = index - s0 as f64 - 1.0;
+
+    // Measure from node s0 + 1 in units of the current cell's physical step.
+    // Only the two windows crossing spin 0.6 have an unequal outer spacing.
+    let (nodes, [ka, kb, kc, kd]) = match s {
+        9 => const { spin_window([-1.0, 0.0, 1.0, 1.5]) },
+        10 => const { spin_window([-2.0, 0.0, 1.0, 2.0]) },
+        _ => return (s0, cubic(t)),
+    };
+    let [a, b, c, d] = nodes.map(|x| t - x);
+    (
+        s0,
+        [
+            b * c * d * ka,
+            a * c * d * kb,
+            a * b * d * kc,
+            a * b * c * kd,
+        ],
+    )
+}
+
 impl<'a> Atlas<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self, String> {
         if bytes.len() != LEN || !bytes.starts_with(MAGIC) {
@@ -173,32 +215,36 @@ impl<'a> Atlas<'a> {
         let offset = y as usize * WIDTH + x as usize - 1;
 
         // Refine where ISCO motion accelerates and the disk becomes edge-on.
-        let spin = if source.spin <= 0.6 {
-            (source.spin + 0.9) / 0.15
-        } else {
-            10.0 + (source.spin - 0.6) / 0.075
-        };
+        let (s0, ws) = spin_stencil(source.spin);
         let angle = if source.inclination_deg <= 63.0 {
             (source.inclination_deg - 15.0) / 6.0
         } else {
             8.0 + (source.inclination_deg - 63.0) * 0.5
         };
-        let s = (spin as usize).min(SPINS - 2);
         let a = (angle as usize).min(ANGLES - 2);
-        let ds = spin - s as f64;
         let da = angle - a as f64;
-        let base = (s * ANGLES + a) * PLANE + offset;
-        let low = |idx| {
+        let at_spin = |idx| {
+            if da == 1.0 {
+                return self.interpolate(idx + PLANE, wx, wy);
+            }
             let p = self.interpolate(idx, wx, wy);
+            if da == 0.0 {
+                return p;
+            }
             let q = self.interpolate(idx + PLANE, wx, wy);
             [p[0] + da * (q[0] - p[0]), p[1] + da * (q[1] - p[1])]
         };
-        let p = low(base);
-        let q = low(base + ANGLES * PLANE);
-        [
-            (p[0] + ds * (q[0] - p[0])) / SCALE,
-            sign * (p[1] + ds * (q[1] - p[1])) / SCALE,
-        ]
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for (i, weight) in ws.into_iter().enumerate() {
+            if weight == 0.0 {
+                continue;
+            }
+            let [r, j] = at_spin(((s0 + i) * ANGLES + a) * PLANE + offset);
+            re += weight * r;
+            im += weight * j;
+        }
+        [re / SCALE, sign * im / SCALE]
     }
 }
 
@@ -341,6 +387,44 @@ mod tests {
         let approaching = intensity(&p, -9.0, 0.0);
         let receding = intensity(&p, 9.0, 0.0);
         assert!(approaching > receding && receding > 0.0);
+    }
+
+    #[test]
+    fn spin_stencil_reproduces_a_cubic_in_physical_spin() {
+        // Physical spins in bake order, independent of the fractional index mapping.
+        const NODES: [f64; SPINS] = [
+            -0.9, -0.75, -0.6, -0.45, -0.3, -0.15, 0.0, 0.15, 0.3, 0.45, 0.6, 0.675, 0.75, 0.825,
+            0.9,
+        ];
+        let p = |x: f64| 1.0 + x * (2.0 + x * (3.0 + 4.0 * x));
+        let samples = NODES.map(p);
+        let check = |spin: f64| {
+            let (first, weights) = spin_stencil(spin);
+            let got: f64 = weights
+                .into_iter()
+                .zip(&samples[first..first + 4])
+                .map(|(w, y)| w * y)
+                .sum();
+            let expected = p(spin);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "spin {spin}: {got} vs {expected}"
+            );
+            first
+        };
+
+        for spin in NODES {
+            check(spin);
+        }
+        // Any four nodes can reproduce a cubic. Also check the window inside
+        // each cell, including the two straddling the step change at 0.6.
+        for (cell, pair) in NODES.windows(2).enumerate() {
+            let first = cell.clamp(1, SPINS - 3) - 1;
+            for t in [0.25, 0.5, 0.75] {
+                let spin = pair[0] + t * (pair[1] - pair[0]);
+                assert_eq!(check(spin), first, "spin {spin}");
+            }
+        }
     }
 
     #[test]

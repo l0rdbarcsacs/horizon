@@ -8,10 +8,15 @@ import Mathlib.Tactic.NormNum
 # ORACLE: calibrated visibility inference
 
 ORACLE is separate from the HZ-001 through HZ-015 guided experiments. These exact-real
-contracts model `decode`, `prepare`, `Likelihood::chi2` and `sample_steps` in
-`crates/radio/src/oracle.rs`, with `Source::validate` and `Observation::validate` from
-`crates/radio/src/lib.rs`. The shortlist uses `variance`, `chi_square` and `initialize` in
-`tools/oracle/src/search.rs`. No convergence or surrogate accuracy is assumed or inferred.
+contracts model `decode`, `prepare`, `Likelihood::chi2`, `Likelihood::refine` and
+`sample_steps` in `crates/radio/src/oracle.rs`, with `Source::validate` and
+`Observation::validate` from `crates/radio/src/lib.rs`. The shortlist uses `variance`,
+`chi_square` and `initialize` in `tools/oracle/src/search.rs`.
+
+Before sampling, `refine` starts from the `grid` incumbent. Its bounds assume a center in
+the prior cube and allow any real step, independently of `linearize` and the Cholesky solve.
+They do not establish IEEE arithmetic behavior, physical or surrogate accuracy, global
+optimality or MCMC convergence.
 -/
 
 @[expose] public section
@@ -88,6 +93,33 @@ theorem cutoff_safe (rows : List Residual) (acc cutoff : ℝ)
   | cons r rest ih =>
     exact (le_add_of_nonneg_right (contribution_spec r).1).trans
       (ih (acc + contribution r) accepted)
+
+/-- One coordinate of the projected step after `n` midpoint backtracks toward the center. -/
+noncomputable def refineTrial (center delta : ℝ) : ℕ → ℝ
+  | 0 => min 1 (max 0 (center + delta))
+  | n + 1 => (refineTrial center delta n + center) / 2
+
+/-- Both the initial projection and every subsequent midpoint stay in the prior interval. -/
+theorem refineTrial_bounds {center : ℝ} (hc : 0 ≤ center ∧ center ≤ 1) (delta : ℝ) (n : ℕ) :
+    0 ≤ refineTrial center delta n ∧ refineTrial center delta n ≤ 1 := by
+  induction n with
+  | zero => exact ⟨le_min zero_le_one (le_max_left _ _), min_le_left _ _⟩
+  | succ n ih =>
+    rw [refineTrial]
+    exact ⟨by linarith only [ih.1, hc.1], by linarith only [ih.2, hc.2]⟩
+
+/-- Each strict comparison preserves the cube and cannot worsen the incumbent's χ².
+`cost` is the full real-valued χ², not the local quadratic model. With incumbent χ² as
+cutoff, `cutoff_safe` already rules out early rejection of a strict improvement. -/
+theorem refine_step (cost : (Fin 3 → ℝ) → ℝ) (center delta : Fin 3 → ℝ)
+    (hc : ∀ i, 0 ≤ center i ∧ center i ≤ 1) (n : ℕ) :
+    let trial := fun i ↦ refineTrial (center i) (delta i) n
+    let chosen := if cost trial < cost center then trial else center
+    cost chosen ≤ cost center ∧ ∀ i, 0 ≤ chosen i ∧ chosen i ≤ 1 := by
+  dsimp only
+  split
+  next h => exact ⟨h.le, fun i ↦ refineTrial_bounds (hc i) (delta i) n⟩
+  next => exact ⟨le_rfl, hc⟩
 
 /-- Twice the log proposal-density ratio for the independence kernel of width 1.25. -/
 noncomputable def correction (oldDistSq newDistSq : ℝ) : ℝ :=

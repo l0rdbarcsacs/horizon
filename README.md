@@ -91,12 +91,22 @@ Disable **ALMA** and **APEX** in Chile. Watch which tracks disappear and how the
 
 [![ORACLE shows 4,096 posterior draws. The diagonal ridge reveals a correlation between mass and spin; the table reports medians, intervals and convergence diagnostics.](.github/readme/oracle.webp)](https://horizon.cerberus.cl/?mode=oracle&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024)
 
-The diagonal ridge shows how a higher spin can compensate for a higher mass. For an input of **4.220 million solar masses**, the median estimate is **4.282 million**. The chains agree, yet the true mass and spin fall just outside their central 68% intervals in this run. Change the noise seed and repeat. Convergence does not guarantee that a particular interval contains the truth.
+**Historical reference.** The ORACLE screenshot above shows an earlier public build, which estimated a median mass of **4.282 million solar masses**. The diagonal ridge shows how a higher spin can compensate for a higher mass.
+
+**Local fit.** The table below comes from the CLI in this checkout, using the same observation (noise seed `5678`) and sampler settings (seed `2027`, 1,024 draws per chain). This version uses cubic interpolation in spin and refines the starting point before sampling. The linked site may run a different build.
+
+| Parameter | Simulated value | Posterior median | P16–P84 |
+|---|---:|---:|---:|
+| Mass (million solar masses) | 4.220 | 4.313 | 4.260–4.365 |
+| Spin | 0.39 | 0.428 | 0.408–0.446 |
+| Inclination | 53.5° | 53.065° | 52.625°–53.520° |
+
+Using the unrounded bounds, only the inclination interval contains the simulated value in this run. Change the noise seed and repeat. Convergence does not guarantee that a particular interval contains the truth.
 
 **Take the experiment with you.** Export **Observation JSON** and import it in **Controls** on another device, or pass it to the Rust CLI. The file contains the target, frequency and samples, without the simulation parameters or noise seed. Imported files stay local. You can cancel a fit without losing the data and export samples, predictions and residuals.
 
 <details>
-<summary><strong>Reproduce the two figures from the terminal</strong></summary>
+<summary><strong>Reproduce the observation, reconstruction and local fit from the terminal</strong></summary>
 
 After the [native build](#run-locally), run these commands from the repository root. The noise seed controls the measurement; the sampler seed controls the chains.
 
@@ -124,7 +134,9 @@ $cli infer -i observed.json --draws 1024 --seed 2027 -o posterior.json \
 - **Array.** ALMA, APEX, SMT, LMT, JCMT, SMA, Pico Veleta and the South Pole Telescope. The [array simulator](crates/radio/src/array.rs) projects Earth-fixed station positions over 16 scans, requiring both ends of a baseline to see the target at 10° elevation or higher. Removing a station preserves the noise on the surviving baselines.
 - **Source.** The [radio model](crates/radio/src/model.rs) ray-traces a stationary, optically thin equatorial disk, not the cinematic RGB image. The 64 × 64 field spans 36 gravitational radii and contains 1 Jy of compact flux. Distances are fixed at 8.2 kpc for Sgr A* and 16.8 Mpc for M87*.
 - **Data.** The Fourier convention is `exp(−2πi(ux + vy))`, east right and north up. `horizon.visibility.v1` uses Gλ for `u,v` and Jy for `re,im,sigma`. Noise is independent Gaussian noise with RMS `sigma` per real and imaginary component. Supply only measured rows, not conjugate copies. Imaging uses natural weighting.
-- **Inference.** Four Metropolis–Hastings chains discard 192 warmup steps each. Priors are uniform in mass (70–130% of the reference mass), signed spin (−0.9 to +0.9) and cos(inclination) (15°–85°). An assumed 0.015 Jy interpolation uncertainty is added in quadrature per component. The reported estimates are marginal medians, not necessarily a joint maximum. Check the 16–84% intervals, split R̂, acceptance and residuals. The inference assumes fixed distance, flux, position angle, phase center and emission law.
+- **Atlas.** The 300 `HZKERR01` planes are unchanged (15 spins × 20 inclinations). The local fit uses cubic Lagrange interpolation across four neighboring spins and linear interpolation between two inclinations. The weights use the actual spin values, not their indices: the spacing drops from 0.15 to 0.075 at spin 0.6. Within each plane, ORACLE still uses cubic Lagrange interpolation on a 4 × 4 grid in `u,v`.
+- **Initialization.** Starting from the best grid point, ORACLE deterministically refines the center with up to eight damped Gauss–Newton steps. It projects each trial point into the prior bounds and halves the step as needed, keeping only moves that lower χ². For this search, [Lean](formal/Horizon/Oracle.lean) shows that projection and midpoint backtracking preserve the bounds and that the selection rule cannot increase χ² over exact reals. It does not prove floating-point accuracy or global optimality.
+- **Inference.** The same four Metropolis–Hastings chains start around the refined center, using the proposal precision computed there. They reject out-of-bounds proposals rather than projecting them and discard 192 warmup steps each. Priors are uniform in mass (70–130% of the reference mass), signed spin (−0.9 to +0.9) and cos(inclination) (15°–85°). An assumed 0.015 Jy interpolation uncertainty is added in quadrature per component. The reported estimates are marginal medians, not necessarily a joint maximum. Check the 16–84% intervals, split R̂, acceptance and residuals. The inference assumes fixed distance, flux, position angle, phase center and emission law.
 
 </details>
 
@@ -328,7 +340,7 @@ Rust runs the simulator. The proofs in [`formal/Horizon`](formal/Horizon) cover 
 | HZ-006, HZ-007, HZ-011 · Cubic interpolation within one Runge–Kutta–Nyström (RKN) ray step | [Integrator](formal/Horizon/Integrator.lean) |
 | Scene interpolation and pixel sampling | [Scene](formal/Horizon/Scene.lean) · [Raster](formal/Horizon/Raster.lean) |
 | Radio baselines, imaging and model fitting | [Array](formal/Horizon/Array.lean) · [Imaging](formal/Horizon/Imaging.lean) · [Oracle](formal/Horizon/Oracle.lean) |
-| Radio atlas: cubic interpolation and index bounds for the 4 × 4 sample grid | [Atlas](formal/Horizon/Atlas.lean) |
+| Radio atlas: polynomial identities for cubic weights and 4 × 4 UV index bounds under assumed cell limits, not a bound on visibility errors | [Atlas](formal/Horizon/Atlas.lean) |
 
 On Linux, install [elan](https://github.com/leanprover/elan), `jq`, Bubblewrap (`bwrap`) and the [Rust prerequisites](#run-locally). The [Lean toolchain](formal/lean-toolchain) and [Mathlib](formal/lakefile.toml) are pinned to v4.37.1. From the repository root:
 

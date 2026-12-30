@@ -119,7 +119,7 @@ impl<F: Fn(Source, f64, f64) -> [f64; 2]> Likelihood<'_, F> {
         sum
     }
 
-    fn locate(&self, start: Option<Source>) -> Point {
+    fn grid(&self, start: Option<Source>) -> (Point, f64) {
         let mut best = start.map_or([0.5; 3], |s| encode(s, self.target));
         let mut cost = self.chi2(best, f64::INFINITY);
         // A supplied accelerator result competes on the exact same likelihood.
@@ -144,12 +144,38 @@ impl<F: Fn(Source, f64, f64) -> [f64; 2]> Likelihood<'_, F> {
                 }
             }
         }
-        best
+        (best, cost)
     }
 
-    // Local Fisher information sets proposal size and orientation, never the
-    // posterior. Add the inverse variance of a unit uniform for weak directions.
-    fn metric(&self, center: Point) -> Metric {
+    // A narrow ridge can run between grid points. Project the Gauss–Newton
+    // step onto the cube only in this search, then backtrack on actual χ².
+    fn refine(&self, mut center: Point, mut cost: f64) -> (Point, Metric) {
+        let (mut metric, mut rhs) = self.linearize(center);
+        'refine: for _ in 0..8 {
+            let delta = metric.solve(rhs);
+            let mut trial = std::array::from_fn(|i| (center[i] + delta[i]).clamp(0., 1.));
+            for _ in 0..8 {
+                if trial == center {
+                    break;
+                }
+                let next = self.chi2(trial, cost);
+                if next < cost {
+                    center = trial;
+                    cost = next;
+                    (metric, rhs) = self.linearize(center);
+                    continue 'refine;
+                }
+                trial = std::array::from_fn(|i| trial[i].midpoint(center[i]));
+            }
+            break;
+        }
+        (center, metric)
+    }
+
+    // Accumulate JᵀWJ and JᵀWr together in prior coordinates. The inverse
+    // variance of a unit uniform damps weak directions, not the likelihood.
+    fn linearize(&self, center: Point) -> (Metric, Point) {
+        let source = decode(center, self.target);
         let probes: [(Source, Source, f64); 3] = std::array::from_fn(|d| {
             let mut lo = center;
             let mut hi = center;
@@ -162,20 +188,24 @@ impl<F: Fn(Source, f64, f64) -> [f64; 2]> Likelihood<'_, F> {
             )
         });
         let mut p = [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]];
+        let mut rhs = [0.; 3];
         for row in &self.rows {
             let s = row.sample;
+            let [re, im] = (self.predict)(source, s.u, s.v);
+            let residual = [s.re - re, s.im - im];
             let jac = probes.map(|(lo, hi, scale)| {
                 let a = (self.predict)(lo, s.u, s.v);
                 let b = (self.predict)(hi, s.u, s.v);
                 [(b[0] - a[0]) * scale, (b[1] - a[1]) * scale]
             });
             for i in 0..3 {
+                rhs[i] += row.weight * (jac[i][0] * residual[0] + jac[i][1] * residual[1]);
                 for j in i..3 {
                     p[i][j] += row.weight * (jac[i][0] * jac[j][0] + jac[i][1] * jac[j][1]);
                 }
             }
         }
-        Metric::new(p)
+        (Metric::new(p), rhs)
     }
 }
 
@@ -200,10 +230,23 @@ impl Metric {
         Self { a, b, c, d, e, f }
     }
 
+    fn solve_upper(&self, rhs: Point) -> Point {
+        let z = rhs[2] / self.f;
+        let y = (rhs[1] - self.e * z) / self.d;
+        let x = (rhs[0] - self.b * y - self.c * z) / self.a;
+        [x, y, z]
+    }
+
+    // Solve Rᵀy = rhs, then Rδ = y.
+    fn solve(&self, rhs: Point) -> Point {
+        let x = rhs[0] / self.a;
+        let y = (rhs[1] - self.b * x) / self.d;
+        let z = (rhs[2] - self.c * x - self.e * y) / self.f;
+        self.solve_upper([x, y, z])
+    }
+
     fn draw(&self, center: Point, noise: Point, scale: f64) -> Point {
-        let z = noise[2] / self.f;
-        let y = (noise[1] - self.e * z) / self.d;
-        let x = (noise[0] - self.b * y - self.c * z) / self.a;
+        let [x, y, z] = self.solve_upper(noise);
         [
             center[0] + scale * x,
             center[1] + scale * y,
@@ -323,8 +366,8 @@ async fn sample_steps(
         target: obs.target,
         predict,
     };
-    let mode = model.locate(start);
-    let metric = model.metric(mode);
+    let (center, cost) = model.grid(start);
+    let (mode, metric) = model.refine(center, cost);
     let mut samples = Vec::with_capacity(CHAINS * draws);
     let mut accepted = 0;
     let mut converged = true;
@@ -525,22 +568,171 @@ mod tests {
         }
     }
 
+    fn experiment_signal(s: Source, _: f64, v: f64) -> [f64; 2] {
+        [
+            s.mass_solar / Target::Sgra.mass_scale(),
+            if v > 0. {
+                s.spin
+            } else {
+                s.inclination_deg.to_radians().cos()
+            },
+        ]
+    }
+
+    #[test]
+    fn summary_interpolates_p16_p50_p84_including_repeated_draws() {
+        // Four chains of 128 draws. The stride permutes all 256 levels;
+        // each accepted state is followed by one rejected proposal.
+        let samples: [_; 4 * 128] = std::array::from_fn(|i| {
+            let level = (17 * (i / 2) % 256) as f64;
+            Source {
+                mass_solar: 4e6 + 1e3 * level,
+                spin: level / 256. - 0.5,
+                inclination_deg: 20. + level / 4.,
+            }
+        });
+        let (q, _) = summarize(&samples, |s| s.inclination_deg).unwrap();
+        // Zero-based positions 81.76, 255.5 and 429.24 all straddle distinct levels.
+        for (actual, expected) in [(q.low, 30.19), (q.median, 51.875), (q.high, 73.56)] {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn likelihood_and_reduced_chi2_add_atlas_variance_per_quadrature() {
+        let mut obs = experiment();
+        for (i, row) in obs.samples.iter_mut().enumerate() {
+            row.sigma = if i % 4 < 2 { 0.01 } else { 0.04 };
+        }
+        // Four copies of each pair: equal real measurements, one imaginary
+        // measurement of spin and one of cos(i). The atlas RMS is in Jy.
+        let expected_chi2 = |s: Source| {
+            let mass = s.mass_solar / obs.target.mass_scale();
+            let imaginary =
+                (s.spin + 0.31).powi(2) + (s.inclination_deg.to_radians().cos() - 0.52).powi(2);
+            let pair = |re: f64, sigma: f64| {
+                (2. * (re - mass).powi(2) + imaginary) / (sigma.powi(2) + 0.015_f64.powi(2))
+            };
+            4. * (pair(1.17, 0.01) + pair(1.07, 0.04))
+        };
+
+        let model = Likelihood {
+            rows: prepare(&obs).unwrap(),
+            target: obs.target,
+            predict: experiment_signal,
+        };
+        let x = [0.5; 3];
+        let cost = model.chi2(x, f64::INFINITY);
+        let expected = expected_chi2(decode(x, obs.target));
+        assert!(
+            (cost - expected).abs() < 1e-12 * expected,
+            "{cost} vs {expected}"
+        );
+
+        let posterior = sample(&obs, 2027, 1024, None, experiment_signal).unwrap();
+        let reduced = posterior.reduced_chi2;
+        let expected = expected_chi2(posterior.best) / 29.;
+        assert!(
+            (reduced - expected).abs() < 1e-12 * expected,
+            "{reduced} vs {expected}"
+        );
+    }
+
+    #[test]
+    fn refinement_follows_a_correlated_off_grid_weighted_solution() {
+        let mut obs = experiment();
+        for (i, row) in obs.samples.iter_mut().enumerate() {
+            let precise = i % 4 < 2;
+            row.sigma = if precise { 0.01 } else { 0.04 };
+            if row.v > 0. {
+                row.im = if precise { -0.04 } else { -0.02 };
+            }
+        }
+        let model = Likelihood {
+            rows: prepare(&obs).unwrap(),
+            target: obs.target,
+            predict: |s, u, v| {
+                let [mass, im] = experiment_signal(s, u, v);
+                [mass - 0.7 * s.spin, if v > 0. { 0.1 * im } else { im }]
+            },
+        };
+        let (grid, cost) = model.grid(None);
+        let (mode, _) = model.refine(grid, cost);
+        assert!(model.chi2(mode, f64::INFINITY) < cost);
+
+        // In (M/M₀ − 0.7a, 0.1a, cos i) the three weighted means decouple.
+        let w1 = 0.01_f64.hypot(0.015).powi(-2);
+        let w2 = 0.04_f64.hypot(0.015).powi(-2);
+        let mean = |a: f64, b: f64| (w1 * a + w2 * b) / (w1 + w2);
+        let spin = mean(-0.04, -0.02) / 0.1;
+        let mass = mean(1.17, 1.07) + 0.7 * spin;
+        let s = decode(mode, obs.target);
+        assert!((s.mass_solar / obs.target.mass_scale() - mass).abs() < 1e-6);
+        assert!((s.spin - spin).abs() < 1e-6);
+        assert!((s.inclination_deg.to_radians().cos() - 0.52).abs() < 1e-6);
+    }
+
+    #[test]
+    fn refinement_moves_along_a_prior_face_without_leaving_support() {
+        let obs = experiment();
+        let model = Likelihood {
+            rows: prepare(&obs).unwrap(),
+            target: obs.target,
+            predict: |s, u, v| {
+                let [mass, im] = experiment_signal(s, u, v);
+                [0.8 * mass, im]
+            },
+        };
+        // The unconstrained solution M/M₀ = 1.12/0.8 lies beyond the upper face.
+        let start = decode([0.3, 0.7, 0.5], obs.target);
+        let (grid, cost) = model.grid(Some(start));
+        let (mode, _) = model.refine(grid, cost);
+        assert!(model.chi2(mode, f64::INFINITY) < cost);
+        let s = decode(mode, obs.target);
+        assert!((s.mass_solar / obs.target.mass_scale() - 1.3).abs() < 1e-12);
+        assert!((s.spin + 0.31).abs() < 1e-6);
+        assert!((s.inclination_deg.to_radians().cos() - 0.52).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cooperative_checkpoints_preserve_atlas_fit() {
+        use std::task::Poll;
+
+        let atlas = Atlas::new(include_bytes!("../data/kerr.bin")).unwrap();
+        let mut obs = experiment();
+        let source = decode([0.57, 0.31, 0.62], obs.target);
+        for row in &mut obs.samples {
+            [row.re, row.im] = atlas.predict(obs.target, source, row.u, row.v);
+        }
+        let pause = async |_, _| {
+            let mut resumed = false;
+            std::future::poll_fn(|cx| {
+                if resumed {
+                    Poll::Ready(Ok(()))
+                } else {
+                    resumed = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await
+        };
+        let sync = fit(&obs, &atlas, 2027, 128).unwrap();
+        let batch = pollster::block_on(fit_cooperative(&obs, &atlas, 2027, 128, pause)).unwrap();
+        assert_eq!(batch.samples, sync.samples);
+        assert_eq!(batch.best, sync.best);
+        assert_eq!(batch.predicted, sync.predicted);
+        assert_eq!(batch.reduced_chi2, sync.reduced_chi2);
+        assert_eq!(batch.r_hat, sync.r_hat);
+        assert_eq!(batch.converged, sync.converged);
+    }
+
     #[test]
     fn recovers_gaussian_marginals_and_reports_original_row_residuals() {
         let obs = experiment();
         let scale = obs.target.mass_scale();
-        let result = sample(&obs, 0, 1024, None, |s, _, v| {
-            [
-                s.mass_solar / scale,
-                if v > 0. {
-                    s.spin
-                } else {
-                    s.inclination_deg.to_radians().cos()
-                },
-            ]
-        })
-        .unwrap();
-        let rms = 0.05_f64.hypot(MODEL_SIGMA);
+        let result = sample(&obs, 0, 1024, None, experiment_signal).unwrap();
+        let rms = 0.05_f64.hypot(0.015);
         assert!(result.converged);
         for (q, center, se) in [
             (result.mass_solar, 1.12 * scale, rms * scale / 4.),
