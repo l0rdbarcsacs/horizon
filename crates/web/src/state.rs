@@ -44,6 +44,9 @@ pub struct State {
     pub rotation: f64,
     pub selected: Option<[f64; 2]>,
     pub trace: Option<Trace>,
+    /// One-based stored point; an unpinned ray opens at its minimum radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ray_sample: Option<usize>,
     pub perf: Perf,
     #[serde(skip)]
     pub radio: Settings,
@@ -85,6 +88,7 @@ impl Default for State {
             rotation: 0.0,
             selected: None,
             trace: None,
+            ray_sample: None,
             perf: Perf::default(),
             radio: Settings::default(),
             clean: 80,
@@ -308,6 +312,11 @@ impl State {
             if s.mode != "echoes" && u.abs() <= 32.0 && v.abs() <= 1.0 {
                 s.selected = Some([u, v]);
                 s.trace = Some(trace(&s.cam, u, v));
+                s.ray_sample = params
+                    .get("sample")
+                    .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| s.has_sample(n));
                 s.playing = false;
             }
         }
@@ -418,8 +427,17 @@ impl State {
         }
         if let Some([u, v]) = self.selected {
             let _ = write!(url, "&u={u}&v={v}");
+            if let Some(n) = self.ray_sample.filter(|&n| self.has_sample(n)) {
+                let _ = write!(url, "&sample={n}");
+            }
         }
         url
+    }
+
+    fn has_sample(&self, n: usize) -> bool {
+        self.trace
+            .as_ref()
+            .is_some_and(|ray| (1..=ray.points.len()).contains(&n))
     }
 
     /// Elapsed proper time of a comparison ZAMO on the equatorial plane, in t_g.
@@ -436,6 +454,22 @@ impl State {
     fn invalidate(&mut self) {
         self.selected = None;
         self.trace = None;
+        self.ray_sample = None;
+    }
+
+    pub(crate) fn inspect(&mut self) {
+        // Lab keeps the same worldline, but no longer applies Cinema's lens
+        // animation. Rewinding must restore the lens that produced the pick.
+        if self.mode == "cinema" {
+            if let Some(start) = &mut self.launch {
+                start.yaw = self.cam.yaw;
+                start.fov = self.cam.fov;
+            }
+        }
+        self.free = false;
+        if self.mode != "experiments" {
+            "lab".clone_into(&mut self.mode);
+        }
     }
 
     fn reset_clocks(&mut self) {

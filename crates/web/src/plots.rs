@@ -9,13 +9,42 @@ use horizon_radio::{
 
 const INK: &str = "#faf6ee";
 const COPPER: &str = "#ffbd75";
-const GRID: &str = "#303136";
-const AXIS: &str = "#65666a";
+const GRID: &str = "#404146";
+const AXIS: &str = "#88898d";
 
 fn svg(kind: &str, size: &str, label: &str) -> String {
+    // Expose individual posterior panels and EHT bins, but not thousands
+    // of separate nodes for the raw visibilities.
+    let role = match kind {
+        "corner" | "comparison" => "group",
+        _ => "img",
+    };
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" class="radio-graph graph-{kind}" width="100%" viewBox="0 0 {size}" role="img" aria-label="{label}" fill="#d2d1cd" font-family="'IBM Plex Mono',ui-monospace,monospace" font-size="14" letter-spacing="0">"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" class="radio-graph graph-{kind}" width="100%" viewBox="0 0 {size}" role="{role}" aria-label="{label}" fill="#e0ded8" font-family="'IBM Plex Mono',ui-monospace,monospace" font-size="14" letter-spacing="0">"##
     )
+}
+
+/// Preserve the readout's fixed precision unless it would erase a measurement.
+pub(crate) fn measured(value: f64, digits: usize) -> String {
+    let mut out = String::new();
+    push_measured(&mut out, value, digits);
+    out
+}
+
+// Write point titles directly into the SVG. Check the actual rounded text
+// rather than approximating the half-way decimal threshold in binary.
+fn push_measured(out: &mut String, value: f64, digits: usize) {
+    let start = out.len();
+    let value = if value == 0.0 { 0.0 } else { value };
+    write!(out, "{value:.digits$}").unwrap();
+    if value != 0.0
+        && out[start..]
+            .bytes()
+            .all(|b| matches!(b, b'0' | b'.' | b'-'))
+    {
+        out.truncate(start);
+        write!(out, "{value:.2e}").unwrap();
+    }
 }
 
 // Black at zero. The two wings have comparable luminance but distinct hues,
@@ -168,8 +197,15 @@ pub(crate) fn map(image: &Image, signed: bool) -> String {
     };
     let field = image.field_uas;
     let mut out = svg("map", "320 320", &format!(
-        "Sky brightness, {field:.1} microarcseconds across. North up, east right. Colour scale {low} to {peak}."
+        "Sky map, {field:.1} microarcseconds across. North up, east right. Colour scale {low} to {peak}."
     ));
+    if tone.peak > 0.0 {
+        out.push_str(if signed {
+            "<desc>Blue is negative, black is zero and warm colours are positive. Equal gain on both sides of the centre tick. The key is linear in value.</desc>"
+        } else {
+            "<desc>Black is zero. Brighter colours show stronger positive emission. The key is linear in value.</desc>"
+        });
+    }
     embed(
         &mut out,
         r#"x="16" y="4" width="288" height="288""#,
@@ -198,7 +234,7 @@ pub(crate) fn map(image: &Image, signed: bool) -> String {
         <path d="M32 38v23h23M29 42l3-5 3 5M51 58l5 3-5 3M32 274h{width:.2}m0 -4v8M32 270v8" fill="none" stroke-width="1.8" stroke="{INK}"/>
         <text x="32" y="30" text-anchor="middle">N</text><text x="62" y="66">E</text>
         <text x="32" y="263">{bar} µas</text><text x="290" y="278" text-anchor="end">{field:.1} µas FoV</text></g>
-        <text x="77" y="312" text-anchor="end">{low}</text><text x="243" y="312">{peak}</text>"##).unwrap();
+        <text x="90" y="312" text-anchor="end">{low}</text><text x="230" y="312">{peak}</text>"##).unwrap();
     if tone.peak > 0.0 {
         // Sample the transfer at *linear* value intervals for an honest key.
         let key: [u8; 257] = std::array::from_fn(|i| {
@@ -207,7 +243,7 @@ pub(crate) fn map(image: &Image, signed: bool) -> String {
         });
         embed(
             &mut out,
-            r#"x="84" y="302" width="152" height="9""#,
+            r#"x="97" y="302" width="126" height="9""#,
             &encode(key.len(), 1, &key, &tone),
         );
         if signed {
@@ -272,15 +308,21 @@ pub(crate) fn uv(obs: &Observation) -> String {
         .fold(0.0_f64, |m, s| m.max(s.u.abs()).max(s.v.abs()));
     let axis = Axis::new(max, 2);
     let unit = axis.unit("Gλ");
-    let mut out = svg("uv", "320 320", &format!(
-        "Fourier plane: {} measured baselines and their conjugates. Both axes in {unit}, u right and v up.", obs.samples.len()
-    ));
-    write!(out, r#"<circle cx="51" cy="13" r="3.4" fill="{COPPER}"/><text x="62" y="18">Measured</text>
+    let mut out = svg(
+        "uv",
+        "320 320",
+        &format!(
+            "Fourier plane: {} measured visibilities. Both axes in {unit}, u right and v up.",
+            obs.samples.len()
+        ),
+    );
+    write!(out, r#"<desc>Filled circles are measurements. Open circles are their conjugates reflected through the origin, not additional observations. Largest absolute coordinate: {} Gλ.</desc>
+        <circle cx="51" cy="13" r="3.4" fill="{COPPER}"/><text x="62" y="18">Measured</text>
         <circle cx="181" cy="13" r="3.4" fill="none" stroke="{INK}" stroke-width="1.5"/><text x="192" y="18">Conjugate</text>
         <g fill="none" stroke="{GRID}"><rect x="48" y="32" width="240" height="240"/>
         <circle cx="168" cy="152" r="60"/><circle cx="168" cy="152" r="120"/>
         <path d="M108 32v240M228 32v240M48 92h240M48 212h240" stroke-dasharray="3 4"/>
-        <path stroke="{AXIS}" d="M48 152h240M168 32v240"/></g>"#).unwrap();
+        <path stroke="{AXIS}" d="M48 152h240M168 32v240"/></g>"#, measured(max, 4)).unwrap();
     for i in -2..=2 {
         let x = 168 + 60 * i;
         let y = 152 - 60 * i;
@@ -306,8 +348,24 @@ pub(crate) fn uv(obs: &Observation) -> String {
     }
     write!(out, r#""/><g fill="{COPPER}">"#).unwrap();
     for s in &obs.samples {
-        write!(out, r#"<circle cx="{:.2}" cy="{:.2}" r="2.25"><title>{} / {} · {:+.2} h · ({:.4}, {:.4}) Gλ</title></circle>"#,
-            168.0 + s.u * px, 152.0 - s.v * px, STATIONS[s.a as usize], STATIONS[s.b as usize], s.hour, s.u, s.v).unwrap();
+        write!(
+            out,
+            r#"<circle cx="{:.2}" cy="{:.2}" r="2.25"><title>{} / {} · "#,
+            168.0 + s.u * px,
+            152.0 - s.v * px,
+            STATIONS[s.a as usize],
+            STATIONS[s.b as usize]
+        )
+        .unwrap();
+        if s.hour > 0.0 {
+            out.push('+');
+        }
+        push_measured(&mut out, s.hour, 2);
+        out.push_str(" h · (u, v) = (");
+        push_measured(&mut out, s.u, 4);
+        out.push_str(", ");
+        push_measured(&mut out, s.v, 4);
+        out.push_str(") Gλ</title></circle>");
     }
     out.push_str("</g></svg>");
     out
@@ -345,69 +403,129 @@ pub(crate) fn comparison(bins: &[Bin]) -> String {
 fn flux_plot(points: impl Iterator<Item = Flux> + Clone, public: bool) -> String {
     let mut longest = 0.0_f64;
     let mut brightest = 0.0_f64;
-    let mut model = false;
+    let mut model_peak: Option<f64> = None;
+    let mut samples = 0;
+    let mut marks = 0;
     for point in points.clone() {
         longest = longest.max(point.baseline);
-        brightest = brightest
-            .max(point.measured)
-            .max(point.model.unwrap_or_default());
-        model |= point.model.is_some();
+        brightest = brightest.max(point.measured);
+        if let Some(value) = point.model {
+            model_peak = Some(value.max(model_peak.unwrap_or_default()));
+        }
+        samples += point.count;
+        marks += 1;
     }
     let x = Axis::new(longest, 4);
-    let y = Axis::new(brightest, 4);
-    let (kind, label, series, unit) = if public {
+    let y = Axis::new(brightest.max(model_peak.unwrap_or_default()), 4);
+    let (kind, label, series, unit, suffix) = if public {
         (
             "comparison",
-            "M87 EHT measurements versus model, relative to the mean short-baseline amplitude",
+            "M87* EHT and model amplitudes versus mean projected baseline",
             "EHT",
-            "Relative |V|",
+            y.unit("Relative |V|"),
+            " (relative)",
         )
     } else {
         (
             "amplitudes",
-            "Visibility amplitude in Jy versus projected baseline",
+            "Visibility amplitude versus projected baseline",
             "Measured",
-            "Jy",
+            format!("|V| ({})", y.unit("Jy")),
+            " Jy",
         )
     };
     let mut out = svg(kind, "360 230", label);
-    write!(out, r#"<text x="5" y="17">{}</text>"#, y.unit(unit)).unwrap();
-    if model {
-        write!(out, r#"<circle cx="152" cy="12" r="3.4" fill="{COPPER}"/><text x="163" y="17">{series}</text>
-            <path d="M265 7l5 5-5 5-5-5z" fill="none" stroke="{INK}" stroke-width="1.5"/><text x="277" y="17">Model</text>"#).unwrap();
-    }
-    for i in 0..=4 {
-        let a = 48 + i * 72;
-        let b = 178 - i * 36;
-        let stroke = if i == 0 { AXIS } else { GRID };
-        write!(out, r#"<path d="M48 {b}h288" stroke="{stroke}"/><path d="M{a} 178v5" stroke="{AXIS}"/>
-            <text x="39" y="{}" text-anchor="end">{}</text><text x="{a}" y="199" text-anchor="middle">{}</text>"#, b + 5, y.tick(i), x.tick(i)).unwrap();
+    if public {
+        write!(out, "<desc>{samples} samples in {marks} nonempty bins. Each series is divided by its own shortest-bin mean. Lines pair measurements and model values within each bin.").unwrap();
+    } else {
+        write!(
+            out,
+            "<desc>{samples} measurements. Brighter circles indicate overlapping samples."
+        )
+        .unwrap();
     }
     write!(
         out,
-        r#"<text x="192" y="223" text-anchor="middle">Baseline ({})</text>"#,
+        " Longest plotted baseline: {} Gλ. Peak {series} amplitude: {}{suffix} (circles).",
+        measured(longest, 4),
+        measured(brightest, 4)
+    )
+    .unwrap();
+    if let Some(peak) = model_peak {
+        write!(
+            out,
+            " Peak model amplitude: {}{suffix} (open diamonds).",
+            measured(peak, 4)
+        )
+        .unwrap();
+    }
+    write!(
+        out,
+        r#"</desc><g font-size="15" aria-hidden="true"><text x="5" y="17">{unit}</text>"#
+    )
+    .unwrap();
+    if model_peak.is_some() {
+        write!(out, r#"<circle cx="161" cy="12" r="3.4" fill="{COPPER}"/><text x="172" y="17">{series}</text>
+            <path d="M278 7l5 5-5 5-5-5z" fill="none" stroke="{INK}" stroke-width="1.5"/><text x="290" y="17">Model</text>"#).unwrap();
+    }
+    write!(
+        out,
+        r#"<path d="M48 178h288" stroke="{AXIS}" stroke-width="1.3"/>"#
+    )
+    .unwrap();
+    for i in 0..=4 {
+        let a = 48 + i * 72;
+        let b = 178 - i * 36;
+        if i != 0 {
+            write!(
+                out,
+                r#"<path d="M48 {b}h288" stroke="{GRID}" stroke-dasharray="4 4"/>"#
+            )
+            .unwrap();
+        }
+        write!(out, r#"<path d="M{a} 178v5M43 {b}h5" stroke="{AXIS}"/>
+            <text x="38" y="{}" text-anchor="end">{}</text><text x="{a}" y="199" text-anchor="middle">{}</text>"#, b + 5, y.tick(i), x.tick(i)).unwrap();
+    }
+    // Composite each raw dot separately: coincident samples build up in
+    // brightness without jitter or aggregation. Binned means stay opaque.
+    let (radius, opacity, diamond, stroke) = if public {
+        (3.3, 1.0, "m0 -6l6 6-6 6-6-6z", 1.5)
+    } else {
+        (2.0, 0.57, "m0 -4l4 4-4 4-4-4z", 1.2)
+    };
+    write!(
+        out,
+        r#"<text x="192" y="223" text-anchor="middle">Baseline ({})</text></g>
+        <g fill="{COPPER}" fill-opacity="{opacity}" stroke-width="{stroke}">"#,
         x.unit("Gλ")
     )
     .unwrap();
-    let radius = if public { 3.7 } else { 2.45 };
     // A Gλ radius does not encode position angle. Never interpolate across
     // unobserved spacings or connect samples from different orientations.
     for point in points {
         let px = 48.0 + point.baseline * 288.0 / x.limit;
         let py = 178.0 - point.measured * 144.0 / y.limit;
-        write!(
-            out,
-            "<g><title>{:.4} Gλ · {series} {:.4}",
-            point.baseline, point.measured
-        )
-        .unwrap();
+        out.push_str(if public {
+            r#"<g role="img"><title>Mean baseline "#
+        } else {
+            "<g><title>Baseline "
+        });
+        push_measured(&mut out, point.baseline, 4);
+        write!(out, " Gλ · {series} ").unwrap();
+        push_measured(&mut out, point.measured, 4);
+        out.push_str(suffix);
         if let Some(value) = point.model {
-            write!(out, " · Model {value:.4}").unwrap();
+            out.push_str(" · Model ");
+            push_measured(&mut out, value, 4);
+            out.push_str(suffix);
         }
         if public {
-            write!(out, " · {} samples", point.count).unwrap();
-        } else {
-            out.push_str(" Jy");
+            let noun = if point.count == 1 {
+                "sample"
+            } else {
+                "samples"
+            };
+            write!(out, " · {} {noun}", point.count).unwrap();
         }
         out.push_str("</title>");
         if let Some(value) = point.model {
@@ -415,22 +533,26 @@ fn flux_plot(points: impl Iterator<Item = Flux> + Clone, public: bool) -> String
             if public {
                 write!(
                     out,
-                    r#"<path d="M{px:.2} {py:.2}V{my:.2}" stroke="{AXIS}" stroke-width="1.5"/>"#
+                    r#"<path d="M{px:.2} {py:.2}V{my:.2}" stroke="{AXIS}"/>"#
                 )
                 .unwrap();
             }
-            write!(out, r#"<path d="M{px:.2} {my:.2}m0 -4l4 4-4 4-4-4z" stroke="{INK}" stroke-width="1.4" fill="none"/>"#).unwrap();
+            write!(out, r#"<path d="M{px:.2} {my:.2}{diamond}" stroke="{INK}" stroke-opacity="{opacity}" fill="none"/>"#).unwrap();
         }
-        write!(out, r#"<circle cx="{px:.2}" cy="{py:.2}" r="{radius}" fill="{COPPER}" fill-opacity=".86"/></g>"#).unwrap();
+        write!(
+            out,
+            r#"<circle cx="{px:.2}" cy="{py:.2}" r="{radius}"/></g>"#
+        )
+        .unwrap();
     }
-    out.push_str("</svg>");
+    out.push_str("</g></svg>");
     out
 }
 
 const BINS: usize = 24;
 const SIDE: usize = BINS * 5;
 const DENSITY: [&str; 10] = [
-    "#472a24", "#663725", "#8d472b", "#b15831", "#cf6e39", "#e98944", "#fca560", "#ffbf7c",
+    "#914a2c", "#a6542e", "#ba5f32", "#ce6b37", "#df7d3e", "#ef914b", "#fca560", "#ffbf7c",
     "#ffd59d", "#fff1cc",
 ];
 
@@ -464,8 +586,9 @@ impl Range {
     }
 }
 
-fn marginal(out: &mut String, bins: &[u32; BINS], range: &Range, interval: Interval) {
+fn marginal(out: &mut String, bins: &[u32; BINS], range: &Range, interval: Interval, label: &str) {
     let peak = f64::from(*bins.iter().max().unwrap());
+    write!(out, r#"<g role="img"><title>{label}: {BINS} equal bins from {} to {}. Peak bin: {peak} draws.</title>"#, range.min, range.max).unwrap();
     let low = range.fraction(interval.low) * SIDE as f64;
     let high = range.fraction(interval.high) * SIDE as f64;
     let mid = range.fraction(interval.median) * SIDE as f64;
@@ -477,13 +600,14 @@ fn marginal(out: &mut String, bins: &[u32; BINS], range: &Range, interval: Inter
     }
     write!(
         out,
-        r#"V{SIDE}"/><path d="M{mid:.2} 0v{SIDE}" stroke="{INK}" stroke-width="1.6"/>"#
+        r#"V{SIDE}"/><path d="M{mid:.2} 0v{SIDE}" stroke="{INK}" stroke-width="2"/></g>"#
     )
     .unwrap();
 }
 
-fn joint(out: &mut String, bins: &[[u32; BINS]; BINS]) {
+fn joint(out: &mut String, bins: &[[u32; BINS]; BINS], x_label: &str, y_label: &str) {
     let peak = f64::from(*bins.iter().flatten().max().unwrap());
+    write!(out, r#"<g role="img"><title>{x_label} horizontally, {y_label} vertically. {BINS} by {BINS} bins. Peak cell: {peak} draws.</title>"#).unwrap();
     let mut paths: [String; DENSITY.len()] = Default::default();
     for (y, row) in bins.iter().rev().enumerate() {
         for (x, &count) in row.iter().enumerate() {
@@ -508,6 +632,7 @@ fn joint(out: &mut String, bins: &[[u32; BINS]; BINS]) {
             .unwrap();
         }
     }
+    out.push_str("</g>");
 }
 
 pub(crate) fn corner(p: &Posterior) -> String {
@@ -516,7 +641,7 @@ pub(crate) fn corner(p: &Posterior) -> String {
     } else {
         (1e6, "M (10⁶ M⊙)")
     };
-    let labels = [mass_label, "Spin a*", "Angle (°)"];
+    let labels = [mass_label, "Spin a*", "Tilt (°)"];
     let intervals = [
         Interval {
             low: p.mass_solar.low / mass_unit,
@@ -549,51 +674,72 @@ pub(crate) fn corner(p: &Posterior) -> String {
         pairs[1][angle][mass] += 1;
         pairs[2][angle][spin] += 1;
     }
-    let mut out = svg("corner", "460 420", &format!(
-        "Posterior of {} draws. Mass, spin and inclination histograms with 16th to 84th percentiles and medians. Joint counts below, square root scale per panel.", p.samples.len()
-    ));
+    // At 19 units the mono figures need 11.4 units each. Keep a full
+    // six-figure y gutter and stagger long endpoint pairs, never round away
+    // the span of a narrow posterior to make the labels fit.
+    let ticks = ranges.each_ref().map(|range| {
+        (
+            format!("{:.*}", range.precision, range.min),
+            format!("{:.*}", range.precision, range.max),
+        )
+    });
+    let stagger = ticks.iter().any(|(lo, hi)| lo.len() + hi.len() > 10);
+    let size = if stagger { "492 484" } else { "492 460" };
+    let high_y = if stagger { 447 } else { 423 };
+    let mut out = svg(
+        "corner",
+        size,
+        &format!(
+            "Joint posterior of {} retained draws: mass, spin and disk inclination.",
+            p.samples.len()
+        ),
+    );
     write!(
         out,
-        r#"<text x="209" y="23" fill="{INK}">{} retained draws</text>
-        <rect x="209" y="39" width="19" height="13" fill="{COPPER}" fill-opacity=".32"/>
-        <text x="236" y="51">16–84%</text><path d="M324 38v15" stroke="{INK}" stroke-width="2"/>
-        <text x="336" y="51">Median</text><text x="209" y="83">Joint density</text>"#,
+        r#"<desc>Diagonal histograms show the 16th to 84th percentiles as shaded bands and medians as white lines. Below the diagonal, brighter cells contain more draws. Each panel uses its own peak and a square root scale for joint counts.</desc>
+        <g font-size="20" aria-hidden="true">
+        <text x="222" y="24" fill="{INK}">{} retained draws</text>
+        <rect x="222" y="40" width="23" height="17" fill="{COPPER}" fill-opacity=".38"/>
+        <text x="254" y="56">16–84%</text><path d="M365 39v19" stroke="{INK}" stroke-width="2"/>
+        <text x="379" y="56">Median</text><text x="222" y="89">Joint counts (√n)</text>"#,
         p.samples.len()
     )
     .unwrap();
     for (i, color) in DENSITY.iter().enumerate() {
         write!(
             out,
-            r#"<rect x="{}" y="97" width="13" height="9" fill="{color}"/>"#,
-            209 + 13 * i
+            r#"<rect x="{}" y="105" width="15" height="13" fill="{color}"/>"#,
+            268 + 15 * i
         )
         .unwrap();
     }
-    out.push_str(r#"<text x="347" y="107">Low → peak</text>"#);
+    out.push_str(r#"<text x="222" y="119">Low</text><text x="482" y="119" text-anchor="end">Peak</text></g><g font-size="19">"#);
     let mut pair = 0;
     for (row, range) in ranges.iter().enumerate() {
-        let y = 4 + row * 128;
-        let x = 64 + row * 132;
-        let low = format!("{:.*}", range.precision, range.min);
-        let high = format!("{:.*}", range.precision, range.max);
-        write!(out, r#"<text x="{x}" y="397">{low}</text><text x="{}" y="397" text-anchor="end">{high}</text>
-            <text x="{}" y="416" text-anchor="middle" fill="{INK}">{}</text>"#, x + SIDE, x + SIDE / 2, labels[row]).unwrap();
+        let y = 5 + row * 136;
+        let x = 82 + row * 140;
+        let (low, high) = &ticks[row];
+        write!(out, r#"<g aria-hidden="true"><path stroke="{AXIS}" d="M{x} 397v6M{} 397v6"/>
+            <text x="{}" y="423">{low}</text><text x="{}" y="{high_y}" text-anchor="end">{high}</text>
+            <text x="{}" y="{}" text-anchor="middle" fill="{INK}">{}</text>"#,
+            x + SIDE, x - 4, x + SIDE + 4, x + SIDE / 2, high_y + 28, labels[row]).unwrap();
         if row > 0 {
-            write!(out, r#"<g text-anchor="end"><text x="58" y="{}">{high}</text><text x="58" y="{}">{low}</text>
-                <text x="58" y="{}" fill="{INK}">{}</text></g>"#, y + 11, y + SIDE, y + SIDE / 2 + 5, if row == 1 { "a*" } else { "i (°)" }).unwrap();
+            write!(out, r#"<g text-anchor="end"><text x="74" y="{}">{high}</text><text x="74" y="{}">{low}</text>
+                <text x="74" y="{}" fill="{INK}">{}</text></g>"#, y + 15, y + SIDE, y + SIDE / 2 + 6, if row == 1 { "a*" } else { "i (°)" }).unwrap();
         }
-        for col in 0..=row {
-            let left = 64 + col * 132;
+        out.push_str("</g>");
+        for (col, label) in labels.iter().enumerate().take(row + 1) {
+            let left = 82 + col * 140;
             write!(out, r##"<g transform="translate({left} {y})"><rect width="{SIDE}" height="{SIDE}" fill="#08090b" stroke="{GRID}"/>"##).unwrap();
             if col == row {
-                marginal(&mut out, &hist[row], range, intervals[row]);
+                marginal(&mut out, &hist[row], range, intervals[row], label);
             } else {
-                joint(&mut out, &pairs[pair]);
+                joint(&mut out, &pairs[pair], label, labels[row]);
                 pair += 1;
             }
             out.push_str("</g>");
         }
     }
-    out.push_str("</svg>");
+    out.push_str("</g></svg>");
     out
 }

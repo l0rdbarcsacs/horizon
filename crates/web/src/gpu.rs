@@ -659,7 +659,11 @@ fn target(
 }
 
 pub(crate) fn same_geometry(a: &Params, b: &Params) -> bool {
-    a.view.truncate() == b.view.truncate()
+    a.view.x == b.view.x && a.view.y == b.view.y && same_camera(a, b)
+}
+
+pub(super) fn same_camera(a: &Params, b: &Params) -> bool {
+    a.view.z == b.view.z
         && a.hole == b.hole
         && a.look == b.look
         && a.lens == b.lens
@@ -763,6 +767,10 @@ impl Renderer {
         self.previous.is_some() && self.check_device().is_ok()
     }
 
+    pub(super) fn configured(&self, size: (u32, u32)) -> bool {
+        self.targets.is_some() && size == (self.config.width, self.config.height)
+    }
+
     pub fn needs_frame(&self) -> bool {
         self.previous
             .as_ref()
@@ -852,19 +860,26 @@ impl Renderer {
         self.check_device()
     }
 
-    pub fn draw(&mut self, p: &Params, measure: Option<&Sink>) -> Result<(), String> {
+    // Report actual queue submissions, not successful calls that reused
+    // history or couldn't acquire a surface. Always service loss first.
+    pub fn draw(
+        &mut self,
+        p: &Params,
+        measure: Option<&Sink>,
+        refine: bool,
+    ) -> Result<bool, String> {
         self.check_device()?;
         let (width, height) = (p.view.x as u32, p.view.y as u32);
         if width == 0 || height == 0 {
-            return Ok(());
+            return Ok(false);
         }
-        if self.targets.is_none() || (width, height) != (self.config.width, self.config.height) {
+        if !self.configured((width, height)) {
             self.resize(width, height)?;
         }
         let previous = self.previous.as_ref().filter(|old| same_geometry(old, p));
         let still = previous.is_some_and(|old| same_light(old, p));
-        if still && !self.needs_frame() {
-            return Ok(());
+        if still && (!refine || !self.needs_frame()) {
+            return Ok(false);
         }
         let sample = if still { self.samples } else { 0 };
         let frame = match self.surface.get_current_texture() {
@@ -872,7 +887,7 @@ impl Renderer {
             Err(gpu::SurfaceError::Timeout) => {
                 self.previous = None;
                 self.samples = 0;
-                return Ok(());
+                return Ok(false);
             }
             Err(gpu::SurfaceError::Outdated | gpu::SurfaceError::Lost) => {
                 self.surface.configure(&self.device, &self.config);
@@ -948,14 +963,20 @@ impl Renderer {
             busy.store(true, Ordering::Relaxed);
             let busy = Arc::downgrade(busy);
             self.queue.on_submitted_work_done(move || {
-                if let Some(busy) = busy.upgrade() {
-                    busy.store(false, Ordering::Relaxed);
-                }
+                // A retired device can settle promises during destruction.
+                // Wake only its live owner, outside any controller borrow.
+                spawn_local(async move {
+                    if let Some(busy) = busy.upgrade() {
+                        busy.store(false, Ordering::Relaxed);
+                        crate::controller::request_frame();
+                    }
+                });
             });
         }
         frame.present();
         self.previous = Some(*p);
         self.samples = sample + 1;
-        self.check_device()
+        self.check_device()?;
+        Ok(true)
     }
 }

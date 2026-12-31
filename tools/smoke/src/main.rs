@@ -272,12 +272,14 @@ impl Tab {
         Ok(())
     }
 
-    fn key(&mut self, key: &str, code: u8) -> Result<()> {
+    fn key(&mut self, code: &str, virtual_key: u8) -> Result<()> {
+        let letter = code.strip_prefix("Key").map(str::to_ascii_lowercase);
+        let key = letter.as_deref().unwrap_or(code);
         for event in ["rawKeyDown", "keyUp"] {
             self.call(
                 "Input.dispatchKeyEvent",
-                json!({"type": event, "key": key,
-                "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}),
+                json!({"type": event, "key": key, "code": code,
+                "windowsVirtualKeyCode": virtual_key, "nativeVirtualKeyCode": virtual_key}),
             )?;
         }
         Ok(())
@@ -428,6 +430,52 @@ impl Tab {
         );
         // Compare all three rendered scenes at the same aspect ratio.
         self.panel(false)
+    }
+
+    fn lab_keyboard(&mut self) -> Result<()> {
+        self.wait_for("#overlay .crosshair")?;
+        self.tab_to("#panel")?;
+        let path = self.markup("#hz-path")?;
+        self.key("ArrowDown", 40)?;
+        self.wait_for(
+            "body.paused[data-mode=lab] #panel:focus #hz-trace:not([hidden]) #dial-sample",
+        )?;
+        self.tab_to("#dial-sample")?;
+        self.key("Home", 36)?;
+        self.until("Home selects the first ray sample", |tab| {
+            Ok(tab.reading("#hz-sample", "/")? == 1.0)
+        })?;
+
+        // Leave the native range before using panel shortcuts.
+        self.tab_to("#hz-trace button:enabled")?;
+        self.key("Escape", 27)?;
+        self.expect_panel(false)?;
+        self.wait_for("#panel-toggle:focus")?;
+        self.key("KeyC", 67)?;
+        self.expect_panel(true)?;
+
+        self.tab_to("#panel select[data-key=quality]")?;
+        self.key("Home", 36)?;
+        self.wait_for("#panel select[data-key=quality]:focus option[value='0']:checked")?;
+        self.wait_for("body.paused[data-mode=lab] #hz-trace:not([hidden]) #dial-sample")?;
+        self.wait_for("#overlay .crosshair")?;
+        ensure!(
+            self.markup("#hz-path")? == path,
+            "Lab navigation changed the photon"
+        );
+        ensure!(
+            self.reading("#hz-sample", "/")? == 1.0,
+            "quality reset the ray sample"
+        );
+
+        self.key("End", 35)?;
+        self.wait_for("#panel select[data-key=quality]:focus option[value='2']:checked")?;
+        // The value attribute is only the range's default. Exercise its live value.
+        self.tab_to("#dial-sample")?;
+        self.key("ArrowRight", 39)?;
+        self.until("rebuilt slider advances from sample 1 to 2", |tab| {
+            Ok(tab.reading("#hz-sample", "/")? == 2.0)
+        })
     }
 
     fn focus_view(&mut self) -> Result<()> {
@@ -724,7 +772,7 @@ impl Tab {
         self.panel(true)?;
         self.tab_to("#panel select[data-key=quality]")?;
         self.key("End", 35)?;
-        self.wait_for("#panel select[data-key=quality] option[value='2']:checked")?;
+        self.wait_for("#panel select[data-key=quality]:focus option[value='2']:checked")?;
         self.scene("kerr", "Kerr")?;
         let kerr = self.screenshot("Kerr changes the rendered disk", false, |disk, lit| {
             lit && distance(disk, &initial) > 5
@@ -738,6 +786,7 @@ impl Tab {
             horizon.contains("1.280"),
             "wrong Kerr horizon in Lab: {horizon}"
         );
+        self.lab_keyboard()?;
         self.scene("classic", "Schwarzschild")?;
         self.screenshot("classic restores the initial disk", false, |disk, lit| {
             lit && distance(disk, &initial) < distance(disk, &kerr)
@@ -756,17 +805,17 @@ impl Tab {
         // Tab through actual focus order, then use native select navigation.
         self.tab_to("select[data-key=experiment]")?;
         self.key("End", 35)?;
-        self.wait_for("select[data-key=experiment] option[value='15']:checked")?;
+        self.wait_for("select[data-key=experiment]:focus option[value='15']:checked")?;
         self.wait_for("#panel #hz-source")?;
         self.click("[data-action=share]")?;
-        self.until("share confirmation", |tab| {
-            let notice = tab.markup("#notice")?;
-            ensure!(
-                !notice.contains("Clipboard blocked") && !notice.contains("Clipboard unavailable"),
-                "{notice}"
-            );
-            Ok(notice.contains("Scene link copied"))
+        self.until("share confirmation or manual link", |tab| {
+            Ok(tab.find("#share-dialog[open] #share-link[readonly]")? != 0
+                || tab.markup("#notice")?.contains("Scene link copied"))
         })?;
+        if self.find("#share-dialog[open]")? != 0 {
+            self.click("#share-dialog [data-action=close]")?;
+            self.wait_for("#share-dialog:not([open])")?;
+        }
         self.benchmark()?;
         self.mode("flight")?;
 

@@ -21,10 +21,10 @@
 ## Explore a scene
 
 - **[Flight](https://horizon.cerberus.cl/)** — drag to orbit, scroll or pinch to zoom. Switch to **Free flight** to fly through the scene. In **Controls**, change the spin, plasma density and disk thickness. Pause on **High** quality to let the GPU refine the fine arcs.
-- **[Lab](https://horizon.cerberus.cl/?mode=lab&spin=0.9&inclination=75&u=-0.4&v=0.1)** — select a pixel and scrub through its trajectory. Compare the conserved quantities, disk crossings and final fate. Export the samples as CSV.
+- **[Lab](https://horizon.cerberus.cl/?mode=lab&spin=0.9&inclination=75&u=-0.4&v=0.1)** — select a pixel and scrub through its trajectory, or jump to the first sample, closest approach or last sample. Compare the conserved quantities, disk crossings and final fate. Export the samples as CSV. **Share** saves the ray and selected sample in the URL (`sample` counts from 1).
 - **[Cinema](https://horizon.cerberus.cl/?mode=cinema)** — ride with an orbiting observer. Compare the observer's clock with coordinate time, hide the instruments and export a still or a camera snapshot.
-- **[Experiments](https://horizon.cerberus.cl/?mode=experiments&experiment=1)** — work through 15 guided setups. [Reverse the spin](https://horizon.cerberus.cl/?mode=experiments&experiment=7), [fall from 12 gravitational radii](https://horizon.cerberus.cl/?mode=experiments&experiment=9) or [probe subpixel offsets near the shadow](https://horizon.cerberus.cl/?mode=experiments&experiment=14).
-- **[Benchmark](https://horizon.cerberus.cl/?mode=benchmark)** — record frame intervals, CPU submission times and available GPU timings. Export the backend, actual resolutions and p50/p95/p99 measurements as JSON.
+- **[Experiments](https://horizon.cerberus.cl/?mode=experiments&experiment=1)** — use **Previous** and **Next** to step through 15 guided setups. [Reverse the spin](https://horizon.cerberus.cl/?mode=experiments&experiment=7), [fall from 12 gravitational radii](https://horizon.cerberus.cl/?mode=experiments&experiment=9) or [probe subpixel offsets near the shadow](https://horizon.cerberus.cl/?mode=experiments&experiment=14).
+- **[Benchmark](https://horizon.cerberus.cl/?mode=benchmark)** — record five seconds of frame intervals, CPU submission times and available GPU timings. Export the last completed run as JSON, including the backend, actual resolutions and p50/p95/p99 measurements. Interrupting a new run keeps the previous result.
 
 <details>
 <summary><strong>Browser controls, touch gestures and image export</strong></summary>
@@ -35,11 +35,11 @@
 | Look and zoom | Drag or use the arrows. Scroll, pinch or press `+` / `−` to zoom. |
 | Inspect light | Click or tap the image, or press `Enter` with the view focused to trace the center ray. |
 | Control the view | `Space` pauses or resumes, `C` toggles controls, `F` toggles focus and `Esc` restores the interface. |
-| Revisit a scene | **Views** resets the camera and clock, keeping quality. **Share** copies a link. **Export → JSON** saves the state for native rendering. |
+| Revisit a scene | **Views** resets the camera and clock, keeping quality. **Share** copies a link or shows it for manual copying if clipboard access fails. **Export → JSON** saves the state for native rendering. |
 
 Free flight moves the viewpoint. The orbit and free-fall observer models determine the physical velocities and clock rates.
 
-**Export** traces a new image on the CPU at 1, 4 or 9 samples per pixel, averaging in linear light. PNG applies exposure and the display transform. OpenEXR preserves scene-linear HDR values. Neither copies live bloom or GPU antialiasing.
+**Export** traces a new image on the CPU at 1, 4 or 9 samples per pixel, averaging in linear light. Select **Cancel render** beside the progress bar to stop tracing. PNG applies exposure and the display transform. OpenEXR preserves scene-linear HDR values. Neither copies live bloom or GPU antialiasing.
 
 **Display** uses the stage size times the device pixel ratio. **HD** and **4K** target 1,920 and 3,840 pixels on the longer edge. The aspect ratio is preserved, subject to a total budget of 4,096 × 2,160 pixels and a 16,384-pixel limit per edge.
 
@@ -55,6 +55,8 @@ Free flight moves the viewpoint. The orbit and free-fall observer models determi
     <img src=".github/readme/echoes.webp" alt="Echoes replay: a single flash leaves the emitter at 12 gravitational radii and reaches the detector at 6 gravitational radii along two curved paths, 33.720 seconds apart.">
   </picture>
 </a>
+
+The timeline shows coordinate time in gravitational units (`t_g = GM/c³`). In Echoes, two ticks mark the arrivals. Select **Arrival A** or **Arrival B** to jump to a tick. Read the delay in seconds on the detector’s own clock, not from the spacing of the ticks.
 
 Try doubling the mass. The paths keep their shape, but the delay in seconds doubles. Switch from **3D map** to **Observer sky** to see where the two images appear. Export the diagram as SVG or both time-stamped paths as CSV or JSON.
 
@@ -91,9 +93,7 @@ Disable **ALMA** and **APEX** in Chile. Watch which tracks disappear and how the
 
 [![ORACLE shows 4,096 posterior draws. The diagonal ridge reveals a correlation between mass and spin; the table reports medians, intervals and convergence diagnostics.](.github/readme/oracle.webp)](https://horizon.cerberus.cl/?mode=oracle&radio_mass=4220000&radio_spin=0.39&radio_angle=53.5&radio_sigma=0.02&radio_seed=5678&radio_draws=1024)
 
-**Historical reference.** The ORACLE screenshot above shows an earlier public build, which estimated a median mass of **4.282 million solar masses**. The diagonal ridge shows how a higher spin can compensate for a higher mass.
-
-**Local fit.** The table below comes from the CLI in this checkout, using the same observation (noise seed `5678`) and sampler settings (seed `2027`, 1,024 draws per chain). This version uses cubic interpolation in spin and refines the starting point before sampling. The linked site may run a different build.
+The diagonal ridge shows how a higher spin can compensate for a higher mass. Each interval bar spans the 16th to 84th percentiles of one parameter’s posterior, with a mark at the median. For this observation the median mass is **4.313 million solar masses**. The table shows the same fit from the CLI (noise seed `5678`, sampler seed `2027`, 1,024 draws per chain).
 
 | Parameter | Simulated value | Posterior median | P16–P84 |
 |---|---:|---:|---:|
@@ -103,7 +103,7 @@ Disable **ALMA** and **APEX** in Chile. Watch which tracks disappear and how the
 
 Using the unrounded bounds, only the inclination interval contains the simulated value in this run. Change the noise seed and repeat. Convergence does not guarantee that a particular interval contains the truth.
 
-**Take the experiment with you.** Export **Observation JSON** and import it in **Controls** on another device, or pass it to the Rust CLI. The file contains the target, frequency and samples, without the simulation parameters or noise seed. Imported files stay local. You can cancel a fit without losing the data and export samples, predictions and residuals.
+**Take the experiment with you.** Export **Observation JSON** and import it in **Controls** on another device, or pass it to the Rust CLI. The file contains the target, frequency and samples, without the simulation parameters or noise seed. Imported data stays local and is not included in shared links. **Controls** shows the active filename. If a replacement fails to load, the previous observation stays active. You can cancel a fit without losing the data and export samples, predictions and residuals.
 
 <details>
 <summary><strong>Reproduce the observation, reconstruction and local fit from the terminal</strong></summary>
@@ -265,7 +265,9 @@ The browser tries **WebGPU → WebGL 2 → WebAssembly CPU** if initialization f
 
 Fast, Balanced and High set the live pixel budget. During cinematic playback on hardware GPUs, Balanced and High retrace subpixel rays near sharp transitions. The renderer averages light before tone mapping and smooths the displayed edges. A paused, stationary view accumulates additional samples. Camera motion or playback resets accumulation. Touch devices and software renderers have smaller budgets; software GPUs omit live retracing and bloom.
 
-The web benchmark distinguishes frame pacing from CPU draw-call time. Where WebGPU timestamps or WebGL 2 disjoint timers are available, GPU timings span a fresh ray map through display shading, excluding presentation. Readback is asynchronous. Unavailable or disjoint samples are not counted.
+In the web benchmark, **Frame** measures the interval between browser updates. On GPU backends, only updates that submit work count. On the WASM CPU backend, each update is a progressive step, so the rate is not full images per second.
+
+**CPU** measures draw-call time. Where WebGPU timestamps or WebGL 2 disjoint timers are available, **GPU** measures the work from a fresh ray map through display shading, excluding presentation. Readback is asynchronous. Unavailable or disjoint samples are not counted.
 
 </details>
 

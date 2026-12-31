@@ -7,6 +7,17 @@
   <meta name="color-scheme" content="dark">
   <meta name="description" content="Fly around a black hole, trace individual rays and see why one flash can arrive twice. Compare light paths and observer clocks in Horizon.">
   <title>Horizon · Relativistic black hole simulator</title>
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Horizon">
+  <meta property="og:title" content="Horizon · Relativistic black hole simulator">
+  <meta property="og:description" content="Trace a ray from the observer back to the disk, compare two arrivals of one flash or simulate a radio telescope array.">
+  <meta property="og:url" content="https://horizon.cerberus.cl/">
+  <meta property="og:image" content="https://horizon.cerberus.cl/static/preview.webp">
+  <meta property="og:image:type" content="image/webp">
+  <meta property="og:image:width" content="1920">
+  <meta property="og:image:height" content="1200">
+  <meta property="og:image:alt" content="Simulated light from an accretion disk bends into bright arcs around a black hole’s shadow.">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="static/mark.svg">
   <link rel="preload" href="static/space.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="static/mono.woff2" as="font" type="font/woff2" crossorigin>
@@ -16,65 +27,67 @@
 </head>
 <body>
   <div id="app">
+    <a class="skip-link" href="#stage">Skip to simulation</a>
+    <a class="skip-link" href="#radio-stage">Skip to observatory</a>
     <header class="topbar">
       <h1 class="brand"><img src="static/mark.svg" width="40" height="40" alt="">Horizon</h1>
       <nav aria-label="Simulation modes" id="modes">
-        <button type="button" data-action="mode" data-value="flight">
+        <button type="button" data-action="mode" data-value="flight" aria-controls="stage panel" title="Flight: explore the black hole">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 18-7-7 18-2.8-8.2L3 10Zm8.2 2.8L16 8M3 17l3-3m1 7 3-3"/></svg>
           Flight
         </button>
-        <button type="button" data-action="mode" data-value="echoes" title="One flash, two arrivals">
+        <button type="button" data-action="mode" data-value="echoes" aria-controls="stage panel" title="Echoes: one flash, two arrivals">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 11C9 1 17 4 20 11M4.5 13c6 8 10 10 15.5 0"/><circle cx="3.5" cy="12" r="1.6"/><circle cx="20.5" cy="12" r="1.6"/><circle cx="12" cy="12" r="2.7"/></svg>
           Echoes
         </button>
-        <button type="button" data-action="mode" data-value="lab">
+        <button type="button" data-action="mode" data-value="lab" aria-controls="stage panel" title="Lab: trace individual light rays">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M2 5c10 0 14 0 20 6M2 19c10 0 14 0 20-6M2 12h3m14 0h3"/></svg>
           Lab
         </button>
-        <button type="button" data-action="mode" data-value="cinema">
+        <button type="button" data-action="mode" data-value="cinema" aria-controls="stage panel" title="Cinema: ride with an orbiting observer">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 4v16M18 4v16M2 9h4m12 0h4M2 15h4m12 0h4m-12-6 5 3-5 3Z"/></svg>
           Cinema
         </button>
-        <button type="button" data-action="mode" data-value="observatory" title="Observatory" aria-label="Observatory">
+        <button type="button" data-action="mode" data-value="observatory" aria-controls="radio-stage panel" title="Observatory: simulate a radio telescope array" aria-label="Observatory array">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 12-6 3 6-12 6Zm1 2-4 2 1 2 4-2m9-10 3 6m-8 5-5 7m5-7 5 7"/></svg>
           <span class="full">Observatory</span><span class="short">Array</span>
         </button>
-        <button type="button" data-action="mode" data-value="experiments" title="Experiments" aria-label="Experiments">
+        <button type="button" data-action="mode" data-value="experiments" aria-controls="stage panel" title="Experiments: explore guided setups" aria-label="Experiments">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8m-6 0v6L3.7 19.1A1.3 1.3 0 0 0 4.8 21h14.4a1.3 1.3 0 0 0 1.1-1.9L14 9V3M7 14c4-2 6 2 10 0"/></svg>
           <span class="full">Experiments</span><span class="short">Expts</span>
         </button>
-        <button type="button" data-action="mode" data-value="benchmark" title="Benchmark" aria-label="Benchmark">
+        <button type="button" data-action="mode" data-value="benchmark" aria-controls="stage panel" title="Benchmark: measure rendering performance" aria-label="Benchmark">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19a10 10 0 1 1 16 0M12 5v2M5.4 8.3l1.4 1.4M3 14h2m14 0h2m-8-1 5-5"/><circle cx="12" cy="14" r="1.6"/></svg>
           <span class="full">Benchmark</span><span class="short">Bench</span>
         </button>
       </nav>
-      <div class="utilities">
+      <div class="utilities" role="group" aria-label="Simulation tools">
         <button type="button" data-action="help" class="icon-button" title="Help and keyboard controls" aria-label="Help and keyboard controls" aria-haspopup="dialog" aria-controls="help-dialog">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.25"/><path d="M9.2 9a2.8 2.8 0 1 1 4.3 2.4c-1.1.7-1.5 1.1-1.5 2.3M12 17v-.3"/></svg>
         </button>
-        <button type="button" data-action="share" class="icon-button" title="Copy a link to this view" aria-label="Share this view by copying a link">
+        <button type="button" data-action="share" class="icon-button" title="Share this view by copying a link" aria-label="Share this view">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.25" cy="12" r="2.7"/><circle cx="18.5" cy="5" r="2.7"/><circle cx="18.5" cy="19" r="2.7"/><path d="m7.65 10.7 8.45-4.4m-8.45 7 8.45 4.4"/></svg>
         </button>
         <button type="button" data-action="export" class="export-button" title="Export an image or data" aria-label="Export" aria-haspopup="dialog" aria-controls="export-dialog">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg><span>Export</span>
         </button>
-        <button type="button" data-action="panel" id="panel-toggle" aria-controls="panel" aria-expanded="false" aria-keyshortcuts="C" title="Toggle simulation controls (C)">
+        <button type="button" data-action="panel" id="panel-toggle" aria-label="Controls" aria-controls="panel" aria-expanded="false" aria-keyshortcuts="C" title="Toggle simulation controls (C)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.25"/><circle cx="15" cy="17" r="2.25"/></svg>
           <span>Controls</span><kbd aria-hidden="true">C</kbd>
         </button>
       </div>
     </header>
 
-    <main id="stage" tabindex="-1" aria-label="Black hole simulation">
-      <img class="poster" src="static/preview.webp" alt="" fetchpriority="high">
+    <div id="stage" role="main" tabindex="-1" aria-label="Black hole simulation">
+      <img class="poster" src="static/preview.webp" width="1920" height="1200" alt="" fetchpriority="high">
       <canvas id="sky" tabindex="0" aria-describedby="stage-help" aria-label="Simulated view of light bent by a black hole">The black hole and its surroundings are rendered on a canvas. The instrument panel provides numerical readings.</canvas>
       <div id="overlay" aria-hidden="true" inert></div>
       <div id="echo-stage"></div>
-      <p class="sr-only" id="stage-help">In Flight, drag to orbit or look around. Pinch or scroll to zoom. Tap a point or press Enter to inspect the center ray. In Echoes, drag to rotate the paths. Press C for controls, Space for playback, F for focus view and Escape to leave focus.</p>
+      <p class="sr-only" id="stage-help">In Flight, drag to orbit and pinch or scroll to zoom. Tap a point in orbit to trace its ray, or press Enter to inspect the center ray. In Echoes, drag or use the arrow keys to rotate the map. Press C for controls, Space for playback, F for focus view and Escape to leave focus.</p>
 
-      <div class="stage-tools">
+      <div class="stage-tools" role="group" aria-label="View controls">
         <button type="button" data-action="views" class="views-button" aria-haspopup="dialog" aria-controls="views-dialog" title="Choose a starting view">
-          <img src="static/preview.webp" width="44" height="26" alt="">
+          <img src="static/preview.webp" width="1920" height="1200" alt="" decoding="async">
           Views
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 9 7 7 7-7"/></svg>
         </button>
@@ -86,11 +99,11 @@
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.1"/><ellipse cx="12" cy="12" rx="11" ry="6" transform="rotate(-32 12 12)"/></svg>
           Orbit
         </button>
-        <button type="button" id="inspect" data-action="inspect" title="Inspect a light ray in the image">
+        <button type="button" id="inspect" data-action="inspect" aria-label="Inspect ray" aria-controls="panel" title="Pause and choose a ray to inspect">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.4"/><path d="M12 1v6m0 10v6M1 12h6m10 0h6"/><circle cx="12" cy="12" r=".8" fill="currentColor" stroke="none"/></svg>
           <span>Inspect ray</span>
         </button>
-        <button type="button" data-action="focus" id="focus" aria-keyshortcuts="F" title="Toggle focus view (F)">
+        <button type="button" data-action="focus" id="focus" aria-label="Focus view" aria-pressed="false" aria-keyshortcuts="F" title="Enter focus view (F)">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
             <path class="expand" d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>
             <path class="restore" d="M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5"/>
@@ -105,6 +118,7 @@
           <span id="readout"></span>
           <span id="attitude"></span>
           <span id="engine"></span>
+          <span class="refining-label">Refining…</span>
         </div>
         <div class="flight-guide" aria-hidden="true">Drag to orbit<span class="wheel">Scroll to zoom</span><span class="pinch">Pinch to zoom</span></div>
         <div id="flight-pad" role="group" aria-label="Free flight. Hold a control to move. Drag the sky to look around.">
@@ -138,9 +152,9 @@
           </div>
         </div>
       </div>
-    </main>
+    </div>
 
-    <section id="radio-stage" aria-label="Interferometric observatory" tabindex="-1"></section>
+    <main id="radio-stage" aria-label="Interferometric observatory" tabindex="-1"></main>
     <aside id="panel" aria-label="Simulation controls and measurements" tabindex="0"></aside>
 
     <footer class="transport" aria-label="Playback and time">
@@ -184,10 +198,15 @@
           <line x1="100%" x2="100%" y1="4" y2="20" stroke="var(--muted)"/>
         </svg>
         <input type="range" id="timeline" data-key="time" min="0" max="120" value="0" step="0.01" aria-label="Coordinate time in gravitational time units" title="Seek in simulation time">
+        <div id="arrival-marks" aria-hidden="true" hidden>
+          <i id="arrival-mark-a"></i>
+          <i id="arrival-mark-b"></i>
+        </div>
+        <div id="time-labels" aria-hidden="true"></div>
       </div>
       <dl class="clocks">
-        <div><dt>Coordinate<span> time</span></dt><dd id="clock">—</dd></div>
-        <div><dt>Proper<span> time</span></dt><dd id="proper">—</dd></div>
+        <div><dt title="Simulation time in gravitational time units">Coordinate<span> time</span></dt><dd id="clock">—</dd></div>
+        <div><dt title="Time on the observer’s clock in seconds">Proper<span> time</span></dt><dd id="proper">—</dd></div>
       </dl>
     </footer>
 
@@ -199,25 +218,25 @@
         </button>
       </header>
       <div class="dialog-content">
-        <p id="views-description">Choose a view to restart Flight with a new camera and black hole spin.</p>
+        <p id="views-description">Choosing a view restarts Flight with the selected camera and spin. Your quality setting stays the same.</p>
         <div class="scenes">
           <button type="button" data-action="scene" data-value="classic" aria-labelledby="classic-title" aria-describedby="classic-camera">
-            <img src="static/preview.webp" alt="">
+            <img src="static/preview.webp" width="1920" height="1200" alt="" loading="lazy" decoding="async">
             <strong id="classic-title">First light</strong>
             <span id="classic-camera">Spin 0 · 76.8° inclination</span>
           </button>
           <button type="button" data-action="scene" data-value="pole" aria-labelledby="pole-title" aria-describedby="pole-camera">
-            <img src="static/pole.webp" alt="" loading="lazy">
+            <img src="static/pole.webp" width="800" height="500" alt="" loading="lazy" decoding="async">
             <strong id="pole-title">Polar orbit</strong>
             <span id="pole-camera">Spin 0.6 · 12° inclination</span>
           </button>
           <button type="button" data-action="scene" data-value="kerr" aria-labelledby="kerr-title" aria-describedby="kerr-camera">
-            <img src="static/kerr.webp" alt="" loading="lazy">
+            <img src="static/kerr.webp" width="800" height="500" alt="" loading="lazy" decoding="async">
             <strong id="kerr-title">Frame dragging</strong>
             <span id="kerr-camera">Spin 0.96 · 65° inclination</span>
           </button>
           <button type="button" data-action="scene" data-value="rim" aria-labelledby="rim-title" aria-describedby="rim-camera">
-            <img src="static/rim.webp" alt="" loading="lazy">
+            <img src="static/rim.webp" width="800" height="500" alt="" loading="lazy" decoding="async">
             <strong id="rim-title">Edge on</strong>
             <span id="rim-camera">Spin 0 · 87° inclination</span>
           </button>
@@ -233,9 +252,12 @@
         </button>
       </header>
       <div class="dialog-content">
-        <p>In <strong>Flight</strong>, drag to orbit the black hole. Pinch or scroll to zoom. Tap a point to pause and trace the light reaching you from that direction.</p>
+        <p>In <strong>Flight</strong>, drag to orbit the black hole. Pinch or scroll to zoom. Tap a point to pause and trace a ray backward from the observer.</p>
+        <p>For finer detail, set quality to <strong>High</strong> in <strong>Controls</strong> and pause. While <strong>Refining…</strong> appears, the renderer works on the same frame. Both clocks stay still.</p>
         <h3>Free flight</h3>
-        <p>Choose <strong>Free flight</strong> to leave orbit. Drag to turn, then hold a direction button or key to move, even while paused. This moves the camera, not the gas. Choose <strong>Orbit</strong> to circle the hole again.</p>
+        <p>Choose <strong>Free flight</strong> and drag to turn. Hold a direction button or key to move, even while paused. This moves the camera. The observer model sets the physical velocity and clock rate. Choose <strong>Orbit</strong> to return to orbit controls.</p>
+        <h3>Keyboard controls</h3>
+        <p>Use these shortcuts with the simulation in focus.</p>
         <dl class="keymap">
           <div><dt>Forward / back</dt><dd><kbd>W</kbd><kbd>S</kbd></dd></div>
           <div><dt>Orbit or strafe left / right</dt><dd><kbd>A</kbd><kbd>D</kbd></dd></div>
@@ -246,24 +268,44 @@
           <div><dt>Play / pause</dt><dd><kbd>Space</kbd></dd></div>
           <div><dt>Show / hide controls</dt><dd><kbd>C</kbd></dd></div>
           <div><dt>Toggle focus view</dt><dd><kbd>F</kbd></dd></div>
-          <div><dt>Exit focus or close a dialog</dt><dd><kbd>Esc</kbd></dd></div>
+          <div><dt>Exit focus or close a dialog or panel</dt><dd><kbd>Esc</kbd></dd></div>
           <div><dt>Inspect the center ray</dt><dd><kbd>Enter</kbd></dd></div>
         </dl>
+        <h3>Following a ray</h3>
+        <p>In <strong>Lab</strong>, move the sample slider to follow a ray backward from the camera. Jump to its first sample, closest approach or last sample to compare readings along the path.</p>
+        <p>In <strong>Experiments</strong>, choose a setup from the list or use <strong>Previous</strong> and <strong>Next</strong> to work through all 15. Each step loads its own starting scene.</p>
         <h3>One flash, two arrivals</h3>
-        <p>In <strong>Echoes</strong>, send a flash and drag the map to see how two paths bend around the hole. Switch to the observer’s sky to see where each image appears. Jump to either arrival or scrub the timeline to compare them.</p>
+        <p>In <strong>Echoes</strong>, send a flash and drag the map to see how two paths bend around the hole. The timeline marks both arrivals. Jump to A or B, then switch to the observer’s sky to see where each image appears.</p>
         <p>Change the source angle in <strong>Controls</strong> to alter the paths. Changing the mass rescales the delay in seconds without changing the map.</p>
         <h3>Radio interferometry</h3>
         <p>In <strong>Observatory</strong>, choose a source and telescope stations. Compare the simulated sky with what the array can recover. <strong>Oracle</strong> estimates mass, spin and inclination from the complex visibilities alone, assuming the selected target’s distance and a fixed emission model.</p>
         <p>The <a href="https://github.com/eventhorizontelescope/2019-D01-01" target="_blank" rel="noopener noreferrer">2017 M87* data from the Event Horizon Telescope Collaboration</a> are a separate amplitude comparison. They are not used as phase-calibrated data for the fit. For the original camera instruments, choose <strong>Live sky</strong>.</p>
         <h3>Reading the image</h3>
-        <p>The dark shadow marks directions where light cannot escape. Gravity bends light from the far side of the disk into arcs above and below the hole. Motion shifts the light’s frequency and changes its brightness.</p>
-        <h3>Comparing clocks</h3>
-        <p>Coordinate time uses <var>t</var><sub>g</sub> = GM/c³. Proper time is what a clock moving with the observer measures. Both gravity and motion affect how fast it ticks.</p>
-        <p>Use <strong>Lab</strong> to study individual rays or <strong>Experiments</strong> to compare light paths in a preset scene. <strong>Share</strong> copies a link to your current view and simulation time.</p>
+        <p>Rays traced backward into the hole form its shadow. Gas along those paths can still appear bright. Gravity bends light from the far side of the disk into arcs above and below the hole. Motion shifts the light’s frequency and changes its brightness.</p>
+        <h3>Distance and clocks</h3>
+        <p>Read distances in gravitational radii, <var>r</var><sub>g</sub> = GM/c². The timeline shows coordinate time in gravitational time units, <var>t</var><sub>g</sub> = GM/c³. Both units scale with the black hole’s mass, <var>M</var>.</p>
+        <p><strong>Proper time</strong> shows seconds on the observer’s clock. Both gravity and motion affect how fast it ticks.</p>
+        <h3>Sharing and export</h3>
+        <p><strong>Share</strong> copies a link to the current scene. If the browser blocks copying, copy the link from the dialog. Imported observations stay on this device. Use <strong>Export</strong> in Observatory to save the visibility data as JSON.</p>
+        <p>PNG and EXR exports trace a new image without the controls. Choose <strong>Cancel render</strong> beside the progress bar to stop an image export.</p>
         <h3>Source and star data</h3>
         <p><a href="https://github.com/l0rdbarcsacs/horizon" target="_blank" rel="noopener noreferrer">Horizon source code on GitHub<span class="sr-only"> (opens in a new tab)</span></a></p>
         <p>Volume uses normalized radial profiles adapted from <a href="https://doi.org/10.5281/zenodo.14793884" target="_blank" rel="noopener noreferrer">Salas et al. (2025), MAD2TC</a>, licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>. The flow between samples is modeled, not an observation.</p>
         <p>Horizon’s star atlas is adapted from the <a href="https://github.com/astronexus/HYG-Database/tree/main/hyg" target="_blank" rel="noopener noreferrer">HYG Star Database v4.1<span class="sr-only"> (opens in a new tab)</span></a> by David Nash / Astronexus. Both the catalog and the atlas are licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0<span class="sr-only"> (opens in a new tab)</span></a>.</p>
+      </div>
+    </dialog>
+
+    <dialog id="share-dialog" aria-labelledby="share-title" aria-describedby="share-description">
+      <header class="dialog-bar">
+        <h2 id="share-title">Share this view</h2>
+        <button type="button" class="icon-button" data-action="close" aria-label="Close sharing" title="Close (Esc)">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 5 14 14M5 19 19 5"/></svg>
+        </button>
+      </header>
+      <div class="dialog-content">
+        <p id="share-description">Horizon couldn’t copy the link automatically. Select the link and use your device’s Copy command.</p>
+        <label for="share-link">Scene link</label>
+        <input type="text" id="share-link" readonly autofocus autocomplete="off" spellcheck="false">
       </div>
     </dialog>
 
@@ -297,7 +339,7 @@
         <div class="formats">
           <button type="button" data-action="png" autofocus>
             <strong class="raster-only">PNG</strong><span class="raster-only">Display image</span>
-            <strong class="echo-only" aria-hidden="true">SVG</strong><span class="echo-only">Download diagram<span class="sr-only"> (SVG)</span></span>
+            <strong class="echo-only">SVG</strong><span class="echo-only">Download diagram</span>
           </button>
           <button type="button" data-action="exr" class="raster-only"><strong>EXR</strong><span>Linear HDR image</span></button>
           <button type="button" data-action="json"><strong>JSON</strong><span>Simulation state</span></button>
@@ -308,15 +350,20 @@
     </dialog>
   </div>
   <div id="notice" role="status" aria-atomic="true"></div>
+  <div id="render-progress" role="group" aria-label="Image export" hidden>
+    <span id="render-label"></span>
+    <progress id="render-meter" max="100" aria-labelledby="render-label"></progress>
+    <button type="button" id="render-cancel" data-action="cancel-render">Cancel render</button>
+  </div>
 
   <article id="reference" aria-label="Horizon offline reference">
      <header class="brand"><img src="static/mark.svg" width="40" height="40" alt="">Horizon</header>
-     <img class="poster" src="static/preview.webp" alt="A render of the black hole’s shadow against the glowing arcs of the accretion disk.">
+     <img class="poster" src="static/preview.webp" width="1920" height="1200" fetchpriority="high" alt="A render of the black hole’s shadow against the glowing arcs of the accretion disk.">
      <div>
        <h2>Relativistic black hole simulator</h2>
-       <p class="wasm-status" role="status">The interactive view hasn’t started. Check that your browser allows WebAssembly and reload when connected. The image above is a still render.</p>
-       <noscript><p>Scripts are disabled, so only the still image and offline reference are available.</p></noscript>
-       <p class="loading">Loading interactive view…</p>
+       <p class="wasm-status" role="status">The interactive view hasn’t started yet. If the still image remains, check your connection, allow WebAssembly in your browser and reload. The reference below is available offline.</p>
+       <noscript><p>Scripts are disabled. Enable them and reload for the interactive view, or explore the still image and offline reference below.</p></noscript>
+       <p class="loading" role="status">Loading the interactive view…</p>
       <details>
         <summary>Offline reference: light, distance and time</summary>
         <p>Horizon follows rays backward from the observer. An escaping ray can show the distant sky. A captured ray ends at the black hole. Either can meet luminous gas on its way, so the visible disk can cover part of the shadow.</p>

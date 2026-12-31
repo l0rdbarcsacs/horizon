@@ -121,6 +121,15 @@ pub(crate) fn notice(message: &str) {
     });
 }
 
+// Only timed feedback belongs to the previous interaction. Leave persistent
+// render and instrument status alone.
+fn dismiss_notice() {
+    if let Some(timer) = NOTICE_TIMER.take() {
+        window().clear_timeout_with_handle(timer);
+        element("notice").set_text_content(None);
+    }
+}
+
 // One CSR text node per instrument. The shell, canvas and native controls retain
 // their identity through clock ticks and renderer replacements.
 fn instrument<T: Copy + Send + Sync + 'static>(
@@ -167,12 +176,19 @@ impl Press {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Ruler {
+    max: f64,
+    separation: Option<f64>,
+}
+
 struct App {
     state: State,
     stage: HtmlElement,
     panel: HtmlElement,
     overlay: HtmlElement,
     timeline: HtmlInputElement,
+    ruler: Option<Ruler>,
     speed: HtmlSelectElement,
     clock: ArcRwSignal<f64>,
     proper: ArcRwSignal<f64>,
@@ -212,6 +228,7 @@ impl App {
             panel: element("panel"),
             overlay: element("overlay"),
             timeline: element("timeline").unchecked_into(),
+            ruler: None,
             speed: element("speed").unchecked_into(),
             clock: instrument("clock", 0., |t| format!("{t:.2} t_g")),
             proper: instrument("proper", 0_f64, |t| {
@@ -330,6 +347,7 @@ impl App {
     }
 
     fn toggle_focus(&mut self) {
+        dismiss_notice();
         if let Some((previous, open)) = self.focus_return.take() {
             self.focus_layout(false);
             self.sheet(open);
@@ -358,18 +376,51 @@ impl App {
         if self.focus_return.take().is_some() {
             self.focus_layout(false);
         }
-        // Keep the camera that produced the ray; applying a Lab preset would
-        // reset the launch event and could change the observer's trajectory.
-        self.state.free = false;
-        if self.state.mode != "experiments" {
-            "lab".clone_into(&mut self.state.mode);
-        }
+        self.state.inspect();
         self.rebuild(true);
         self.sheet(true);
         let _ = element("sky").focus();
     }
 
+    // The slider measures coordinate time, not the detector's proper seconds.
+    // Its calibration is independent of playback, mass and the camera.
+    fn calibrate_timeline(&mut self) {
+        let max = experiments::duration(&self.state);
+        let separation = (self.state.mode == "echoes").then_some(self.state.separation);
+        let previous = self.ruler.replace(Ruler { max, separation });
+        if previous == self.ruler {
+            return;
+        }
+        if previous.is_none_or(|old| old.max != max) {
+            self.timeline.set_max(&max.to_string());
+            self.timeline.set_value_as_number(self.state.time);
+            let quarter = max / 4.;
+            let digits = if quarter.fract() == 0. { 0 } else { 2 };
+            element("time-labels").set_inner_html(&format!(
+                "<span>0</span><span>{quarter:.digits$}</span><span>{:.digits$}</span>\
+                 <span>{:.digits$}</span><span>{max:.digits$} t_g</span>",
+                2. * quarter,
+                3. * quarter,
+            ));
+        }
+        if previous.is_none_or(|old| old.separation.is_some() != separation.is_some()) {
+            element("arrival-marks").set_hidden(separation.is_none());
+        }
+        if separation.is_some() {
+            let flash = self.state.flash();
+            for (id, travel) in [
+                ("arrival-mark-a", flash.a.travel),
+                ("arrival-mark-b", flash.b.travel),
+            ] {
+                element(id)
+                    .set_attribute("style", &format!("left: {}%", 100. * travel / max))
+                    .unwrap_throw();
+            }
+        }
+    }
+
     fn rebuild(&mut self, top: bool) {
+        self.calibrate_timeline();
         let s = &self.state;
         document()
             .body()
@@ -389,7 +440,6 @@ impl App {
             class(&button, "active", selected);
             flag(&button, "aria-pressed", selected);
         }
-        self.timeline.set_max(&experiments::duration(s).to_string());
         self.speed.set_value(&s.speed.to_string());
         let scroll = if top { 0 } else { self.panel.scroll_top() };
         let old_details = (!top).then(|| self.panel.query_selector_all("details").unwrap_throw());
@@ -623,7 +673,9 @@ impl App {
                 self.engine.set((name, w, h));
                 self.resolution = (w, h);
             }
-            self.state.perf.record(now, cpu_ms, w, h, name);
+            if renderer.submitted() {
+                self.state.perf.record(now, cpu_ms, w, h, name);
+            }
         }
         if running && !self.state.perf.running() {
             self.state.playing = false;
@@ -650,7 +702,7 @@ impl App {
 
     fn cancel_run(&mut self) {
         if self.state.perf.running() {
-            self.state.perf = output::Perf::default();
+            self.state.perf.cancel();
             self.state.playing = false;
             self.rebuild(false);
             notice("Benchmark stopped.");
@@ -672,16 +724,53 @@ impl App {
         self.invalidate();
     }
 
+    fn restore_control(&self, el: &Element, key: &str, value: &str) {
+        let find = |selector: &str| self.panel.query_selector(selector).ok().flatten();
+        let next = if let Some(step) = el.get_attribute("data-step") {
+            // The destination value changes with every step. At a boundary
+            // the disabled arrow is no longer a focus target.
+            find(&format!(
+                "button[data-key=experiment][data-step='{step}']:enabled"
+            ))
+            .or_else(|| find("select[data-key=experiment]"))
+        } else if el.has_attribute("data-value") {
+            find(&format!(
+                "button[data-key='{key}'][data-value='{value}']:not([data-step])"
+            ))
+        } else {
+            find(&format!("{}[data-key='{key}']", el.local_name()))
+        };
+        if let Some(next) = next {
+            let _ = next.unchecked_into::<HtmlElement>().focus();
+        }
+    }
+
     fn set_control(&mut self, el: &Element, key: &str, value: &str, rebuild: bool) {
         if key == "sample" {
+            if self.state.trace.is_none() {
+                return;
+            }
+            self.state.ray_sample = value.parse().ok();
+            if el.has_attribute("data-value") {
+                element("dial-sample")
+                    .unchecked_into::<HtmlInputElement>()
+                    .set_value(value);
+            }
             panel::project(&self.state);
             return;
+        }
+        let preset = matches!(key, "mode" | "experiment");
+        if preset || matches!(key, "free" | "echo_view" | "radio_reset") {
+            dismiss_notice();
         }
         self.cancel_run();
         let was_playing = self.state.playing;
         let was_free = self.state.free;
         let was_radio = self.state.is_radio();
         self.state.set(key, value);
+        if was_radio && key == "radio_reset" {
+            radio::action("radio-reset", &self.state);
+        }
         if was_radio && !self.state.is_radio() {
             radio::leave();
             if self.renderer.is_none() {
@@ -692,14 +781,12 @@ impl App {
             panel::update(&self.state);
             return;
         }
-        let preset = matches!(key, "mode" | "experiment");
         if preset || was_free != self.state.free || key == "echo_view" {
             self.clear_input();
             self.last_frame = None;
         }
         if key == "separation" {
-            self.timeline
-                .set_max(&experiments::duration(&self.state).to_string());
+            self.calibrate_timeline();
         }
         if key == "echo_view" {
             export_options(&self.state);
@@ -708,20 +795,15 @@ impl App {
             self.state.playing = false;
         }
         if preset || rebuild {
-            let restore =
-                self.panel.contains(Some(el)) && document().active_element().as_ref() == Some(el);
+            let restore = self.panel.contains(Some(el))
+                && (el.has_attribute("data-step")
+                    || document().active_element().as_ref() == Some(el));
             self.rebuild(preset);
             if preset {
                 self.mode_sheet();
             }
             if restore {
-                let mut selector = format!("[data-key='{key}']");
-                if el.has_attribute("data-value") {
-                    selector.push_str(&format!("[data-value='{value}']"));
-                }
-                if let Ok(Some(next)) = self.panel.query_selector(&selector) {
-                    let _ = next.unchecked_into::<HtmlElement>().focus();
-                }
+                self.restore_control(el, key, value);
             }
         } else {
             if was_playing != self.state.playing {
@@ -732,6 +814,10 @@ impl App {
     }
 
     fn action(&mut self, button: &Element, action: &str) {
+        if action == "cancel-render" {
+            output::cancel_render();
+            return;
+        }
         let value = attr(button, "data-value");
         match action {
             "export" if self.state.is_radio() => radio::action("radio-observation", &self.state),
@@ -749,10 +835,11 @@ impl App {
             "focus" => self.toggle_focus(),
             "scene" => {
                 close_dialog(button);
+                dismiss_notice();
                 self.clear_input();
                 self.last_frame = None;
                 if self.state.perf.running() {
-                    self.state.perf = output::Perf::default();
+                    self.state.perf.cancel();
                     self.state.playing = false;
                 }
                 self.state.scene(&value);
@@ -771,10 +858,13 @@ impl App {
                 }
             }
             "reset" => {
+                dismiss_notice();
                 let mode = std::mem::take(&mut self.state.mode);
                 let experiment = self.state.experiment;
+                self.state.perf.cancel();
                 self.state = State {
                     experiment,
+                    perf: std::mem::take(&mut self.state.perf),
                     ..State::default()
                 };
                 self.state.set("mode", &mode);
@@ -796,6 +886,7 @@ impl App {
                     notice("A running renderer is required to measure performance.");
                     return;
                 }
+                dismiss_notice();
                 self.clear_input();
                 self.benchmark_time = 0.;
                 self.last_frame = None;
@@ -803,6 +894,7 @@ impl App {
                 self.state.set("time", "0");
                 self.state.selected = None;
                 self.state.trace = None;
+                self.state.ray_sample = None;
                 self.state.playing = true;
                 self.state.perf.start();
                 self.rebuild(false);
@@ -842,9 +934,11 @@ impl App {
         if self.state.mode == "echoes" {
             return;
         }
+        dismiss_notice();
         self.cancel_run();
         self.state.playing = false;
         self.state.selected = Some([u, v]);
+        self.state.ray_sample = None;
         self.state.trace = Some(ray::trace(&self.state.cam, u, v));
         // Resolve the ray before changing aspect; auto-fit must not move it.
         self.reveal_inspector();
@@ -981,6 +1075,11 @@ impl App {
             if self.state.mode == "echoes" && self.state.echo_view == 1 {
                 return;
             }
+            // Retire old feedback once at gesture start, not on every move:
+            // a download can finish while the pointer is still down.
+            if self.contacts.is_empty() {
+                dismiss_notice();
+            }
             self.cancel_run();
             self.dragging = !self.contacts.is_empty();
             let _ = self.stage.set_pointer_capture(point.id);
@@ -1045,18 +1144,22 @@ fn click(event: Event) {
     let Some(el) = target(&event) else {
         return;
     };
-    if let Some(button) = closest(&el, "[data-action]") {
+    if let Some(button) = closest(&el, "[data-action]:not(:disabled)") {
         let action = attr(&button, "data-action");
         APP.with_borrow_mut(|app| app.action(&button, &action));
-        // Pointer-operated stage controls should leave keyboard navigation
-        // with the scene. Native keyboard activation keeps its tab position.
-        if event.unchecked_ref::<MouseEvent>().detail() > 0
-            && (matches!(
+        // Keyboard activation keeps its tab position unless the invoking
+        // radio stage disappears in favor of the live sky.
+        let focus_scene = if event.unchecked_ref::<MouseEvent>().detail() > 0 {
+            matches!(
                 action.as_str(),
                 "mode" | "panel" | "emit" | "play" | "reset"
-            ) || (action == "set" && closest(&button, "#echo-stage").is_some()))
-            && !APP.with_borrow(|app| app.state.is_radio())
-        {
+            ) || (action == "set" && closest(&button, "#echo-stage").is_some())
+        } else {
+            action == "mode"
+                && attr(&button, "data-value") == "sky"
+                && closest(&button, "#radio-stage").is_some()
+        };
+        if focus_scene && !APP.with_borrow(|app| app.state.is_radio()) {
             let _ = element("sky").focus();
         }
     } else if let Some(dialog) = el.dyn_ref::<HtmlDialogElement>() {
@@ -1087,12 +1190,20 @@ fn control(event: Event) {
     };
     if let Some(select) = el.dyn_ref::<HtmlSelectElement>() {
         if event.type_() == "change" {
-            APP.with_borrow_mut(|app| app.set_control(&el, &key, &select.value(), key != "speed"));
+            // A picker can commit a choice without first focusing the select.
+            let _ = select.focus();
+            let rebuild = !matches!(key.as_str(), "speed" | "quality");
+            APP.with_borrow_mut(|app| app.set_control(&el, &key, &select.value(), rebuild));
         }
     } else if let Some(input) = el.dyn_ref::<HtmlInputElement>() {
-        if key.starts_with("radio_") && input.type_() == "number" {
+        if key == "radio_seed" {
             if event.type_() == "change" {
-                APP.with_borrow_mut(|app| app.set_control(&el, &key, &input.value(), true));
+                // A blur can commit the seed on the way to a station button.
+                // Keep both nodes mounted through that click or Tab.
+                APP.with_borrow_mut(|app| {
+                    app.set_control(&el, &key, &input.value(), false);
+                    input.set_value_as_number(f64::from(app.state.radio.seed));
+                });
             }
             return;
         }
@@ -1160,8 +1271,18 @@ fn keyboard(event: Event) {
             return;
         }
     }
-    if code != "Escape" && closest(&el, "button, a, summary").is_some() {
-        return;
+    if let Some(control) = closest(&el, "button, a, summary, #panel") {
+        // Keep scrolling and native activation local. The advertised
+        // shortcuts also work when focus is on their own buttons.
+        let shortcut = match code.as_str() {
+            "Escape" => true,
+            "KeyC" => matches!(control.id().as_str(), "panel-toggle" | "panel"),
+            "KeyF" => matches!(control.id().as_str(), "focus" | "panel"),
+            _ => false,
+        };
+        if !shortcut {
+            return;
+        }
     }
     match code.as_str() {
         "Space" => {

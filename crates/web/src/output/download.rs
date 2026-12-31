@@ -9,7 +9,7 @@ use exr::{
 };
 use horizon_optics::{light, transfer, Params, Vec2, Vec3};
 use horizon_physics::{flash, horizon, isco, lapse, photon_radius, tg};
-use js_sys::{Array, Promise, Uint8Array};
+use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use serde::Serialize;
 use std::{
     cell::Cell,
@@ -19,18 +19,101 @@ use std::{
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    Blob, BlobPropertyBag, HtmlAnchorElement, HtmlCanvasElement, HtmlSelectElement, Url, Window,
+    Blob, BlobPropertyBag, Document, Element, HtmlAnchorElement, HtmlCanvasElement,
+    HtmlDialogElement, HtmlElement, HtmlInputElement, HtmlSelectElement, Url, Window,
 };
 
 const NO_WINDOW: &str = "Browser window unavailable.";
 const NO_MEMORY: &str = "Not enough memory to export. Choose a smaller image or use the CLI.";
 const PNG_ERROR: &str = "Could not encode the PNG image.";
 const EXR_ERROR: &str = "Could not encode the OpenEXR image.";
-const CLIPBOARD_ERROR: &str = "Clipboard blocked. Allow clipboard access and try again.";
+const SHARE_ERROR: &str = "Could not show the scene link. Allow clipboard access and try again.";
+const PROGRESS_ERROR: &str = "Render controls unavailable. Reload the page and try again.";
 const MAX_PIXELS: u32 = 4096 * 2160;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderState {
+    Idle,
+    Running,
+    Cancelling,
+}
+
 thread_local! {
-    static RENDERING: Cell<bool> = const { Cell::new(false) };
+    static RENDER: Cell<RenderState> = const { Cell::new(RenderState::Idle) };
+}
+
+pub(crate) fn cancel_render() {
+    // The active task keeps the slot until its encoder and partial Blob parts
+    // have dropped. A quick restart cannot clear another task's cancellation.
+    if RENDER.get() == RenderState::Running {
+        RENDER.set(RenderState::Cancelling);
+    }
+}
+
+fn check_cancellation() -> Result<(), &'static str> {
+    if RENDER.get() == RenderState::Cancelling {
+        return Err("Image render cancelled.");
+    }
+    Ok(())
+}
+
+fn element<T: JsCast>(doc: &Document, id: &str) -> Option<T> {
+    doc.get_element_by_id(id)?.dyn_into().ok()
+}
+
+fn focus_button(doc: &Document, selector: &str) {
+    if let Ok(Some(button)) = doc.query_selector(selector) {
+        let _ = button.unchecked_ref::<HtmlElement>().focus();
+    }
+}
+
+struct RenderProgress {
+    panel: HtmlElement,
+    meter: Element,
+    label: Element,
+    summary: String,
+}
+
+impl RenderProgress {
+    fn start(doc: &Document, summary: String) -> Result<Self, &'static str> {
+        let progress = Self {
+            panel: element(doc, "render-progress").ok_or(PROGRESS_ERROR)?,
+            meter: doc
+                .get_element_by_id("render-meter")
+                .ok_or(PROGRESS_ERROR)?,
+            label: doc
+                .get_element_by_id("render-label")
+                .ok_or(PROGRESS_ERROR)?,
+            summary,
+        };
+        progress.update(0)?;
+        RENDER.set(RenderState::Running);
+        progress.panel.set_hidden(false);
+        Ok(progress)
+    }
+
+    fn update(&self, percent: usize) -> Result<(), &'static str> {
+        let value = percent.to_string();
+        self.meter
+            .set_attribute("value", &value)
+            .map_err(|_| PROGRESS_ERROR)?;
+        self.label
+            .set_text_content(Some(&format!("{} · {value}%", self.summary)));
+        Ok(())
+    }
+}
+
+impl Drop for RenderProgress {
+    fn drop(&mut self) {
+        let restore_focus = self.panel.matches(":focus-within").unwrap_or(false);
+        self.panel.set_hidden(true);
+        RENDER.set(RenderState::Idle);
+        if restore_focus {
+            if let Some(doc) = self.panel.owner_document() {
+                focus_button(&doc, "[data-action=export]");
+            }
+        }
+    }
 }
 
 pub fn perform(action: &str, s: &State, canvas: &HtmlCanvasElement) -> Result<String, String> {
@@ -75,30 +158,35 @@ pub fn perform(action: &str, s: &State, canvas: &HtmlCanvasElement) -> Result<St
             if w == 0 || h == 0 {
                 return Err("Wait for the first frame before exporting.".into());
             }
-            if RENDERING.get() {
-                return Err("An image is still rendering. Wait for its download.".into());
+            match RENDER.get() {
+                RenderState::Idle => {}
+                RenderState::Running => {
+                    return Err("An image is rendering. Cancel it or wait for the download.".into());
+                }
+                RenderState::Cancelling => return Err("Cancelling the previous render…".into()),
             }
             // Freeze optics, output grid and sampling before the next animation tick.
             let frame = Frame::capture(s)?;
             let linear = action == "exr";
             let format = if linear { "OpenEXR" } else { "PNG" };
-            let message = format!(
-                "Rendering {format} at {} × {} px · {} spp{}…",
+            let summary = format!(
+                "{format} · {} × {} px · {} spp{}",
                 frame.p.view.x,
                 frame.p.view.y,
                 frame.samples(),
                 if frame.limited { " · size capped" } else { "" }
             );
-            RENDERING.set(true);
+            let doc = canvas.owner_document().ok_or(NO_WINDOW)?;
+            let progress = RenderProgress::start(&doc, summary)?;
             spawn_local(async move {
-                let result = frame.export(linear).await;
-                RENDERING.set(false);
+                let result = frame.export(linear, &progress).await;
+                drop(progress);
                 match result {
                     Ok(()) => notice(&format!("{format} download requested.")),
                     Err(error) => notice(error),
                 }
             });
-            Ok(message)
+            Ok(format!("{format} render started."))
         }
         _ => Err("Unknown export format.".into()),
     }
@@ -125,22 +213,76 @@ fn scene_url(s: &State) -> Result<String, &'static str> {
     Ok(format!("https://horizon.cerberus.cl/?{query}"))
 }
 
-fn share(s: &State) -> Result<String, String> {
-    let clipboard = web_sys::window().ok_or(NO_WINDOW)?.navigator().clipboard();
-    if clipboard.is_undefined() || clipboard.is_null() {
-        return Err("Clipboard unavailable. Export JSON to get the scene link.".into());
+fn write_clipboard(window: &Window, url: &str) -> Option<Promise> {
+    // The typed write_text binding cannot catch a synchronous exception.
+    // Restricted browsers can omit the method or throw before returning a promise.
+    let clipboard = Reflect::get(&window.navigator(), &"clipboard".into()).ok()?;
+    if !clipboard.is_object() {
+        return None;
     }
-    // Start the write inside the user gesture. Success depends on permission
-    // and is only reported after the browser resolves the promise.
-    let pending = clipboard.write_text(&scene_url(s)?);
+    let write = Reflect::get(&clipboard, &"writeText".into())
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    write.call1(&clipboard, &url.into()).ok()?.dyn_into().ok()
+}
+
+fn manual_share(doc: &Document, url: &str) -> Result<(), &'static str> {
+    let dialog = element::<HtmlDialogElement>(doc, "share-dialog").ok_or(SHARE_ERROR)?;
+    let link = element::<HtmlInputElement>(doc, "share-link").ok_or(SHARE_ERROR)?;
+    link.set_value(url);
+    if !dialog.open() {
+        // Native close and Escape restore this target even on browsers where
+        // pointer activation does not give the invoking button focus.
+        focus_button(doc, "[data-action=share]");
+        dialog.show_modal().map_err(|_| SHARE_ERROR)?;
+    }
+    link.focus().map_err(|_| SHARE_ERROR)?;
+    // Keep the active end at the origin, not the tail of the scene query.
+    // The browser clamps the selection end to the input's UTF-16 length.
+    link.set_selection_range_with_direction(0, u32::MAX, "backward")
+        .map_err(|_| SHARE_ERROR)?;
+    link.set_scroll_left(0);
+    Ok(())
+}
+
+fn share(s: &State) -> Result<String, String> {
+    const COPYING: &str = "Copying scene link…";
+    const COPIED: &str = "Scene link copied.";
+
+    let window = web_sys::window().ok_or(NO_WINDOW)?;
+    let doc = window.document().ok_or(NO_WINDOW)?;
+    // Freeze the public link once. Permission prompts may outlive the view.
+    let url = scene_url(s)?;
+    // The controller publishes every return value. Keep unrelated feedback
+    // (e.g. an active render) when the dialog supplies its own instructions.
+    let status = doc.get_element_by_id("notice");
+    let message = status
+        .as_ref()
+        .and_then(|node| node.text_content())
+        .filter(|text| !matches!(text.as_str(), COPYING | COPIED))
+        .unwrap_or_default();
+    let Some(pending) = write_clipboard(&window, &url) else {
+        manual_share(&doc, &url)?;
+        return Ok(message);
+    };
     spawn_local(async move {
-        notice(if JsFuture::from(pending).await.is_ok() {
-            "Scene link copied."
-        } else {
-            CLIPBOARD_ERROR
-        });
+        if JsFuture::from(pending).await.is_ok() {
+            notice(COPIED);
+        } else if let Err(error) = manual_share(&doc, &url) {
+            notice(error);
+        } else if let Some(node) = status {
+            // A render may have finished while clipboard permission was pending.
+            if node.text_content().as_deref() == Some(COPYING) {
+                node.set_text_content(None);
+            }
+        }
     });
-    Ok("Copying scene link…".into())
+    Ok(if message.is_empty() {
+        COPYING.into()
+    } else {
+        message
+    })
 }
 
 fn manifest(
@@ -367,12 +509,7 @@ impl Frame {
     fn capture(s: &State) -> Result<Self, &'static str> {
         let window = web_sys::window().ok_or(NO_WINDOW)?;
         let doc = window.document().ok_or(NO_WINDOW)?;
-        let select = |id: &str| {
-            doc.get_element_by_id(id)?
-                .dyn_into::<HtmlSelectElement>()
-                .ok()
-                .map(|el| el.value())
-        };
+        let select = |id: &str| element::<HtmlSelectElement>(&doc, id).map(|el| el.value());
         let stage = doc.get_element_by_id("stage").ok_or(NO_WINDOW)?;
         let (width, height) = (stage.client_width(), stage.client_height());
         if width <= 0 || height <= 0 {
@@ -413,13 +550,14 @@ impl Frame {
         self.offsets.len() * self.offsets.len()
     }
 
-    async fn export(&self, linear: bool) -> Result<(), &'static str> {
+    async fn export(&self, linear: bool, progress: &RenderProgress) -> Result<(), &'static str> {
+        check_cancellation()?;
         let mut out = ImageWriter::new()?;
         let (name, mime) = if linear {
-            self.exr(&mut out).await?;
+            self.exr(&mut out, progress).await?;
             ("horizon.exr", "image/x-exr")
         } else {
-            self.png(&mut out).await?;
+            self.png(&mut out, progress).await?;
             ("horizon.png", "image/png")
         };
         out.flush().map_err(|_| NO_MEMORY)?;
@@ -432,6 +570,7 @@ impl Frame {
 
     async fn render_rows(
         &self,
+        progress: &RenderProgress,
         mut consume: impl FnMut(usize, &[Vec3]) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
         let window = web_sys::window().ok_or(NO_WINDOW)?;
@@ -448,7 +587,8 @@ impl Frame {
         let mut row = Vec::new();
         row.try_reserve_exact(width).map_err(|_| NO_MEMORY)?;
         let mut last_yield = clock.now();
-        let mut last_notice = last_yield;
+        let mut last_update = last_yield;
+        let mut displayed = 0;
         for y in 0..height {
             row.clear();
             for start in (0..width).step_by(batch) {
@@ -477,14 +617,18 @@ impl Frame {
                 // Check time by rays, not pixels: 9 spp must stay interactive too.
                 let now = clock.now();
                 if now - last_yield >= 6.0 {
-                    if now - last_notice >= 1_000.0 {
+                    if now - last_update >= 200.0 {
                         let percent = (y * width + end) * 100 / (width * height);
-                        notice(&format!(
-                            "Rendering {width} × {height} · {samples} spp · {percent}%"
-                        ));
-                        last_notice = now;
+                        if percent != displayed {
+                            progress.update(percent)?;
+                            displayed = percent;
+                        }
+                        last_update = now;
                     }
                     timeout(&window, 0).await?;
+                    // This is the only suspension point, including on the last
+                    // batch. Never resume encoding or download after Cancel.
+                    check_cancellation()?;
                     last_yield = clock.now();
                 }
             }
@@ -492,7 +636,11 @@ impl Frame {
         Ok(())
     }
 
-    async fn png(&self, out: &mut ImageWriter) -> Result<(), &'static str> {
+    async fn png(
+        &self,
+        out: &mut ImageWriter,
+        progress: &RenderProgress,
+    ) -> Result<(), &'static str> {
         let p = &self.p;
         let mut encoder = png::Encoder::new(out, p.view.x as u32, p.view.y as u32);
         encoder.set_color(png::ColorType::Rgb);
@@ -504,7 +652,7 @@ impl Frame {
         let mut rgb = Vec::new();
         rgb.try_reserve_exact(p.view.x as usize)
             .map_err(|_| NO_MEMORY)?;
-        self.render_rows(|_, row| {
+        self.render_rows(progress, |_, row| {
             rgb.clear();
             rgb.extend(row.iter().map(|&hdr| {
                 light::tonemap(p, hdr)
@@ -520,7 +668,11 @@ impl Frame {
         writer.finish().map_err(|_| PNG_ERROR)
     }
 
-    async fn exr(&self, out: &mut ImageWriter) -> Result<(), &'static str> {
+    async fn exr(
+        &self,
+        out: &mut ImageWriter,
+        progress: &RenderProgress,
+    ) -> Result<(), &'static str> {
         let (w, h) = (self.p.view.x as usize, self.p.view.y as usize);
         // Uncompressed EXR has one fixed-size chunk per row. Precompute the
         // offsets so neither seeking nor a second full-frame encoding pass is needed.
@@ -553,7 +705,7 @@ impl Frame {
         scanline
             .try_reserve_exact(8 + row_bytes)
             .map_err(|_| NO_MEMORY)?;
-        self.render_rows(|y, row| {
+        self.render_rows(progress, |y, row| {
             scanline.clear();
             scanline.extend_from_slice(&(y as i32).to_le_bytes());
             scanline.extend_from_slice(&(row_bytes as i32).to_le_bytes());

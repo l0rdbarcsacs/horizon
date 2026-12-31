@@ -20,77 +20,77 @@ struct Guide {
 const GUIDES: [Guide; 15] = [
     Guide {
         title: "One flash, two arrivals",
-        task: "Press Play from A or scrub to B. Both images come from one flash at 12 M, 170° around the hole from a static detector at 6 M.",
-        theory: "A sweeps 170° to the right. B travels the other way through 190°. Both paths turn outside the photon sphere. The detector measures Δτ = √(2/3) Δt. The rings mark image positions, and each pulse fades after arrival.",
+        task: "Press Play at A or jump to B. How long does the detector wait? Both clocks start at A here. In Echoes they start at emission.",
+        theory: "One flash at 12 M reaches a static detector at 6 M. A sweeps 170° to the right and B sweeps 190° to the left. Both paths turn outside the photon sphere. The rings mark the images as each pulse fades. Travel times run from emission in coordinate time. The detector measures the gap as Δτ = √(2/3) Δt.",
     },
     Guide {
         title: "Time dilation",
-        task: "Move a hovering clock inward. Compare one minute at infinity with the reading on the local clock.",
+        task: "Move the hovering clock inward. How many local seconds pass in one minute at infinity?",
         theory: "For a static Schwarzschild observer, dτ/dt = √(1 − 2M/r). An identical clock farther out accumulates more time between the same coordinate instants.",
     },
     Guide {
         title: "Light deflection",
-        task: "Aim the center ray closer to the shadow. Compare its bend with the weak-field prediction, or pick another ray in the sky.",
+        task: "Reduce the impact parameter b. How far does the measured bend depart from the weak-field estimate? Pick a ray to try another path.",
         theory: "For a scattering ray, add the two local acute endpoint angles to the angular sweep and subtract π. This measures bending between finite endpoints. The distant, weak-field estimate 4M/b fails near capture.",
     },
     Guide {
         title: "Photon sphere",
-        task: "Change the observer radius. Watch the angular size of the shadow change while the circular light orbit stays at 3 M.",
+        task: "Change the observer radius. Does the shadow’s half-angle change? Does the photon orbit move?",
         theory: "Unstable circular null orbits set the shadow edge, not the horizon at 2 M. For an observer outside 3 M, sin α = 3√3 M √(1 − 2M/r) / r. The marks indicate the four cardinal points on that cone.",
     },
     Guide {
         title: "Capture or scatter",
-        task: "Aim just inside or outside the critical impact parameter. Check the center ray’s fate, then pick a ray across the boundary.",
+        task: "Aim just inside and outside the critical curve. Which ray escapes? Pick a ray near the boundary to compare its angular sweep.",
         theory: "Outside the Schwarzschild photon sphere, an inward ray with b below 3√3 M cannot turn back. For larger b the radial potential has an outer turning point.",
     },
     Guide {
         title: "Spectral shift",
-        task: "Compare opposite sides of the disk. Pick a bright pixel to measure where a 656.28 nm hydrogen line would appear.",
+        task: "Compare the two limbs of the disk. Which shifts the 656.28 nm hydrogen line to shorter wavelengths? Pick a bright pixel to measure it.",
         theory: "The energy ratio g = νobs / νem includes gravity and relative motion. Wavelength scales as 1/g. At fixed emitted bolometric intensity the observed intensity scales as g⁴.",
     },
     Guide {
         title: "Frame dragging",
-        task: "Reverse the spin. Watch the sign of the rotation required to keep the observer’s angular momentum at zero.",
+        task: "Reverse the spin. Which way must the observer rotate to keep zero angular momentum?",
         theory: "A zero-angular-momentum observer rotates at ω = −gₜφ / gφφ. This is a coordinate rate relative to distant stars, not a local velocity through the frame.",
     },
     Guide {
         title: "Prograde and retrograde ISCO",
-        task: "Reverse the hole’s spin while keeping the disk rotating in the positive direction. Compare its inner edge with the opposite orbit.",
+        task: "Reverse the hole’s spin. The disk still rotates in the positive direction. Which spin brings its inner edge closer to the horizon?",
         theory: "The innermost stable circular orbit (ISCO) sets the disk edge. Co-rotation permits stable motion deeper in. The ideal binding efficiency 1 − E at that edge neglects photon capture and stresses there.",
     },
     Guide {
         title: "Radial free fall",
-        task: "Press Play to fall from 12 M. Rewind to launch and compare the local speed with the slowing coordinate clock.",
-        theory: "A geodesic dropped from rest at infinity has dr/dτ = −√(2M/r). It crosses the horizon in finite proper time even though Schwarzschild coordinate time diverges there.",
+        task: "Press Play to follow the fall from 12 M. As the local speed rises, what happens to the clock rate dτ/dt?",
+        theory: "A geodesic dropped from rest at infinity has dr/dτ = −√(2M/r). It crosses the horizon in finite proper time even though Schwarzschild coordinate time diverges there. The camera stops just outside the horizon.",
     },
     Guide {
         title: "Tidal forces",
-        task: "Choose a black hole mass in solar masses. At fixed r/M, compare the relative acceleration across a two-meter freely falling instrument.",
-        theory: "Radial separation stretches at 2GMℓ/R³. Each transverse separation contracts at half that magnitude. At fixed R/M the accelerations scale as the inverse square of the mass.",
+        task: "Change the mass in solar masses at fixed r/M. Which hole stretches a two-meter freely falling instrument more?",
+        theory: "The radial stretching acceleration across a length ℓ at radius R is 2GM<sub>BH</sub>ℓ/R³. Each transverse separation contracts at half that magnitude. At fixed R/r<sub>g</sub> the accelerations scale as the inverse square of the mass.",
     },
     Guide {
         title: "Higher-order images",
-         task: "Switch from an opaque disk to a thin one. At the preset aim the center ray intersects the disk twice. Pick near the rim to compare other paths.",
-        theory: "Strong bending can take one line of sight through multiple emitting radii. A thin disk can reveal a later crossing along the backward ray. The delay difference compares the two emission times at one observation.",
+        task: "Compare Thin and Opaque. Which model reveals the second crossing? Pick near the rim to try another path.",
+        theory: "At the preset aim the center ray crosses the disk twice. An opaque disk hides the second crossing, but the ray trace reports both. The emission gap is the difference between the two lookback times at one observation.",
     },
     Guide {
         title: "Periapsis precession",
-        task: "Choose a radius for a nearly circular test orbit. Compare the azimuthal and radial periods as you approach 6 M.",
-        theory: "For a small radial perturbation, Ωr = Ωφ √(1 − 6M/r). The orbit advances through more than 360° between successive periapses. The radial oscillation vanishes at the ISCO.",
+        task: "Move a nearly circular test orbit toward 6 M. Which period grows relative to the other, radial or azimuthal?",
+        theory: "For a small radial perturbation, Ωr = Ωφ √(1 − 6M/r). The orbit advances through more than 360° between successive periapses. The radial oscillation frequency vanishes at the ISCO.",
     },
     Guide {
         title: "Schwarzschild versus Kerr",
-        task: "Switch the spin on and off without moving the camera. Compare the equatorial photon orbits and the shape of the shadow.",
+        task: "Switch the spin on and off. How do the equatorial photon orbits and the shape of the shadow change?",
         theory: "In Kerr, the horizon lies at r₊ = M + √(M² − a²). Prograde and retrograde circular light paths split into two radii. The coordinate horizon radius is not the apparent shadow size.",
     },
     Guide {
         title: "Critical subrings",
-        task: "Aim successively closer to the critical curve. Compare how much farther the center ray winds for each smaller offset.",
+        task: "Increase n to aim closer to the critical curve. How much extra angular sweep does each step add?",
         theory: "Near the Schwarzschild critical curve the winding grows logarithmically. Each extra half turn reduces the asymptotic impact offset by e⁻π. The ray solution can distinguish offsets smaller than a screen pixel.",
     },
     Guide {
         title: "Aberration and source evolution",
-        task: "Switch between hovering and orbiting. Press Play to compare the disk phase now with its phase when light left the first crossing. Pick another pixel to change the source.",
+        task: "Compare aberration in Hover and Orbit. Press Play. How far has the disk turned since emission at the first crossing? Pick a pixel to sample another ring.",
         theory: "The camera holds latitude under thrust. A transverse ray in the local stationary frame shifts toward the motion by arcsin(v/c). Disk material advances at Ω = 1/r³ᐟ². The phases track a marker starting at 0° on the sampled ring.",
     },
 ];
@@ -250,21 +250,113 @@ pub fn preset(s: &mut State, id: usize) {
     fit_flash(s);
 }
 
-fn button(out: &mut String, key: &str, value: impl fmt::Display, name: &str) {
-    write!(out, "<button type='button' class='button' data-action='set' data-key='{key}' data-value='{value}'>{name}</button>").unwrap();
+fn button(
+    out: &mut String,
+    key: &str,
+    value: impl fmt::Display,
+    name: impl fmt::Display,
+    attrs: impl fmt::Display,
+) {
+    write!(out, "<button type='button' class='button' data-action='set' data-key='{key}' data-value='{value}'{attrs}>{name}</button>").unwrap();
+}
+
+fn pressed(active: bool) -> &'static str {
+    if active {
+        " aria-pressed='true'"
+    } else {
+        " aria-pressed='false'"
+    }
+}
+
+// W/S and the arrow keys can change these settings without rebuilding the panel.
+// Keep the rendered targets so steering never needs to solve for an aim again.
+const CAMERA_IDS: [&str; 3] = ["hz-choice-1", "hz-choice-2", "hz-choice-3"];
+
+#[derive(Clone, Copy, Default)]
+struct CameraChoices {
+    targets: [Option<f64>; CAMERA_IDS.len()],
+    active: Option<&'static str>,
+}
+
+impl CameraChoices {
+    fn matches(s: &State, target: f64) -> bool {
+        if matches!(s.experiment, 2 | 4 | 12) {
+            return s.cam.radius == target;
+        }
+        // An aim sets both axes and measures the center, not a picked off-axis ray.
+        // Allow only the round trip between radians and degrees in a scene link.
+        let pitch = if s.experiment == 6 { -6.5 } else { 0.0 };
+        s.selected.is_none_or(|p| p == [0.0; 2])
+            && (s.cam.pitch.to_degrees() - pitch).abs() < 1e-12
+            && (s.cam.yaw.to_degrees() - target).abs() < 1e-12
+    }
+
+    fn write(
+        &mut self,
+        s: &State,
+        out: &mut String,
+        i: usize,
+        value: f64,
+        name: impl fmt::Display,
+    ) {
+        let id = CAMERA_IDS[i];
+        let key = if matches!(s.experiment, 2 | 4 | 12) {
+            "radius"
+        } else {
+            "aim"
+        };
+        let active = Self::matches(s, value);
+        self.targets[i] = Some(value);
+        if active {
+            self.active = Some(id);
+        }
+        button(
+            out,
+            key,
+            value,
+            name,
+            format_args!(" id='{id}' aria-pressed='{active}'"),
+        );
+    }
+
+    fn sync(mut self, s: &State, doc: &web_sys::Document) {
+        let active = self
+            .targets
+            .iter()
+            .position(|target| target.is_some_and(|value| Self::matches(s, value)))
+            .map(|i| CAMERA_IDS[i]);
+        if active == self.active {
+            return;
+        }
+        for (id, value) in [(self.active, "false"), (active, "true")] {
+            if let Some(el) = id.and_then(|id| doc.get_element_by_id(id)) {
+                let _ = el.set_attribute("aria-pressed", value);
+            }
+        }
+        self.active = active;
+        CAMERA_CHOICES.set(self);
+    }
 }
 
 fn controls(s: &State, out: &mut String) {
     let r = s.cam.radius;
-    out.push_str("<div class='group'>");
+    let mut camera = CameraChoices::default();
+    out.push_str("<div class='group' role='group' aria-labelledby='hz-task'>");
     match s.experiment {
         1 => {
-            button(out, "time", 0, "Arrival A");
+            button(
+                out,
+                "time",
+                0,
+                "Arrival A",
+                " title='Jump to A, the start of both clocks'",
+            );
             button(
                 out,
                 "time",
                 flash::solve().delay / FLASH_RATE_SQUARED.sqrt(),
                 "Arrival B",
+                " title='Jump to B, the second arrival'",
             );
         }
         2 | 4 | 12 => {
@@ -273,60 +365,83 @@ fn controls(s: &State, out: &mut String) {
                 4 => [6, 8, 12],
                 _ => [8, 12, 24],
             };
-            for radius in radii {
-                button(out, "radius", radius, &format!("{radius} M"));
+            for (i, radius) in radii.into_iter().enumerate() {
+                camera.write(s, out, i, f64::from(radius), format_args!("{radius} M"));
             }
         }
         3 => {
-            for b in [5.5, 8.0, 12.0] {
-                button(out, "aim", aim(r, b).to_degrees(), &format!("b = {b}"));
+            for (i, b) in [5.5, 8.0, 12.0].into_iter().enumerate() {
+                camera.write(s, out, i, aim(r, b).to_degrees(), format_args!("b = {b} M"));
             }
         }
         5 => {
-            for (factor, name) in [(0.99, "Inside"), (1.01, "Outside")] {
-                button(out, "aim", aim(r, factor * critical_b()).to_degrees(), name);
+            for (i, (factor, name)) in [(0.99, "Inside"), (1.01, "Outside")]
+                .into_iter()
+                .enumerate()
+            {
+                camera.write(s, out, i, aim(r, factor * critical_b()).to_degrees(), name);
             }
         }
         6 => {
-            button(out, "aim", -15, "Left limb");
-            button(out, "aim", 15, "Right limb");
+            camera.write(s, out, 0, -15.0, "Left limb");
+            camera.write(s, out, 1, 15.0, "Right limb");
         }
         7 | 8 => {
             let a = if s.experiment == 7 { 0.9 } else { 0.95 };
             for spin in [-a, 0.0, a] {
-                button(out, "spin", spin, &format!("{spin:+.2}"));
+                button(
+                    out,
+                    "spin",
+                    spin,
+                    format_args!("{spin:+.2}"),
+                    pressed(s.cam.spin == spin),
+                );
             }
         }
-        9 => button(out, "time", 0, "Rewind to launch"),
+        9 => button(out, "time", 0, "Rewind to launch", ""),
         10 => {
             for (mass, label) in [(10.0, "10"), (4e6, "4 million"), (6.5e9, "6.5 billion")] {
-                button(out, "mass", mass, label);
+                button(out, "mass", mass, label, pressed(s.mass == mass));
             }
         }
         11 => {
-            button(out, "disk", 1, "Opaque");
-            button(out, "disk", 2, "Thin");
+            button(out, "disk", 1, "Opaque", pressed(s.disk == 1));
+            button(out, "disk", 2, "Thin", pressed(s.disk == 2));
         }
         13 => {
-            button(out, "spin", 0, "Schwarzschild");
-            button(out, "spin", 0.95, "Kerr");
+            button(out, "spin", 0, "Schwarzschild", pressed(s.cam.spin == 0.0));
+            button(out, "spin", 0.95, "Kerr", pressed(s.cam.spin == 0.95));
         }
         14 => {
-            for n in 0..3 {
-                button(
+            for (i, n) in (0..3).enumerate() {
+                camera.write(
+                    s,
                     out,
-                    "aim",
+                    i,
                     aim(r, subring_b(n)).to_degrees(),
-                    &format!("n = {n}"),
+                    format_args!("n = {n}"),
                 );
             }
         }
         15 => {
-            button(out, "observer", "zamo", "Hover");
-            button(out, "observer", "orbit", "Orbit");
+            button(
+                out,
+                "observer",
+                "zamo",
+                "Hover",
+                pressed(s.observer == "zamo"),
+            );
+            button(
+                out,
+                "observer",
+                "orbit",
+                "Orbit",
+                pressed(s.observer == "orbit"),
+            );
         }
         _ => unreachable!(),
     }
+    CAMERA_CHOICES.set(camera);
     out.push_str("</div>");
 }
 
@@ -487,12 +602,18 @@ fn flash_report(s: &State, out: &mut String) {
         <path d='M9 45V22M{b} 45V22' stroke='var(--accent, #ffbd75)' stroke-width='2'/>
         <g fill='currentColor' font-size='12' text-anchor='middle'><text x='9' y='15'>A</text><text x='{b}' y='15'>B</text></g>
         <path id='hz-cursor' transform='translate({now} 0)' d='M0 18V49m-4 5 4-5 4 5' fill='none' stroke='currentColor'/></svg>").unwrap();
-    row(out, "Proper lag Δτ", format_args!("{:.7} t_g", flash.delay));
     row(
         out,
-        "Detector lag",
-        format_args!("{:.5} s", flash.delay * tg(s.mass)),
+        "Coordinate lag Δt",
+        format_args!("{:.7} t_g", flash.b.travel - flash.a.travel),
     );
+    row(out, "Proper lag Δτ", format_args!("{:.7} t_g", flash.delay));
+    let lag = flash.delay * tg(s.mass);
+    if lag < 0.001 {
+        row(out, "Detector lag", format_args!("{lag:.6e} s"));
+    } else {
+        row(out, "Detector lag", format_args!("{lag:.5} s"));
+    }
     row(out, "Frequency ratio g", format_args!("{:.6}", flash.g));
     for (label, arrival) in [("A · right", flash.a), ("B · left", flash.b)] {
         row(
@@ -555,7 +676,7 @@ fn measurements(s: &State) -> String {
         9 => show!("Horizon", "{:.2} M", horizon(a)),
         10 => {
             let transverse = -2.0 / (r.powi(3) * tg(s.mass).powi(2));
-            show!("Mass", "{:.3e} M_sun", s.mass);
+            show!("Mass", "{:.3e} M⊙", s.mass);
             show!("Radial", "{:+.3e} m/s²", -2.0 * transverse);
             show!("Transverse", "{transverse:+.3e} m/s²");
         }
@@ -685,13 +806,44 @@ fn view(s: &State) -> View {
 
 thread_local! {
     static DISPLAYED: Cell<Option<View>> = const { Cell::new(None) };
+    static CAMERA_CHOICES: Cell<CameraChoices> = Cell::new(CameraChoices::default());
     // Inverse angular frequency and flight time from HZ-015's sampled disk hit.
     static EMITTER: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
 }
 
+fn navigation(out: &mut String, id: usize) {
+    let total = GUIDES.len();
+    out.push_str("<div class='guide-nav' role='group' aria-label='Experiment navigation'>");
+    for (step, label, target) in [("prev", "Previous", id - 1), ("next", "Next", id + 1)] {
+        if step == "next" {
+            write!(out, "<span id='hz-position'>{id} / {total}</span>").unwrap();
+        }
+        let attrs = format_args!(
+            " data-step='{step}' aria-label='{label} experiment' aria-describedby='hz-position'"
+        );
+        if (1..=total).contains(&target) {
+            button(out, "experiment", target, label, attrs);
+        } else {
+            button(
+                out,
+                "experiment",
+                "",
+                label,
+                format_args!("{attrs} disabled"),
+            );
+        }
+    }
+    out.push_str("</div>");
+}
+
 pub fn html(s: &State) -> String {
-    let guide = &GUIDES[s.experiment - 1];
-    let mut out = String::from("<section class='section'><h2>Guided experiments</h2><label class='field'><span>Choose a setup</span><select data-key='experiment'>");
+    let id = s.experiment;
+    let guide = &GUIDES[id - 1];
+    let mut out = format!(
+        "<section class='section'><h2><label for='hz-guide'>Guided experiments</label></h2>\
+        <select id='hz-guide' data-key='experiment' title='HZ-{id:03} · {}'>",
+        guide.title
+    );
     for (i, entry) in GUIDES.iter().enumerate() {
         let id = i + 1;
         let selected = if s.experiment == id { " selected" } else { "" };
@@ -702,15 +854,26 @@ pub fn html(s: &State) -> String {
         )
         .unwrap();
     }
-    write!(out, "</select></label><p class='hint'>{}</p>", guide.task).unwrap();
+    out.push_str("</select>");
+    navigation(&mut out, id);
+    write!(
+        out,
+        "<p class='hint' id='hz-task'><strong>Task:</strong> {}</p>",
+        guide.task
+    )
+    .unwrap();
     controls(s, &mut out);
     out.push_str("</section><section class='section'><h2>Measurements</h2>");
     let results = measurements(s);
     live_values(s, |id, label, value| {
         write!(out, "<div class='row'><span>{label}</span><output aria-live='off' id='{id}'>{value}</output></div>").unwrap();
     });
-    write!(out, "<div id='hz-results'>{results}</div></section><section class='section'><h2>Physics</h2><p class='hint'>{}</p><p class='hint'>M = GM/c² · t_g = GM/c³ = {:.5} s</p><div class='group'>", guide.theory, tg(s.mass)).unwrap();
-    button(&mut out, "experiment", s.experiment, "Restore setup");
+    write!(out, "<div id='hz-results'>{results}</div></section><section class='section'><h2>Physics</h2>\
+        <p class='hint'>{}</p><p class='hint'>Lengths use the gravitational radius, 1 M = r<sub>g</sub> = GM<sub>BH</sub>/c². \
+        The time unit is t<sub>g</sub> = r<sub>g</sub>/c = {:.6e} s.</p><div class='group'>", guide.theory, tg(s.mass)).unwrap();
+    button(&mut out, "experiment", id, "Restore setup", format_args!(
+        " aria-label='Restore setup for HZ-{id:03}' title='Reset the camera and clocks and clear the picked ray for HZ-{id:03}'"
+    ));
     out.push_str("</div></section>");
     DISPLAYED.set(Some(view(s)));
     out
@@ -729,6 +892,7 @@ pub fn update(s: &State) {
     };
     if changed {
         if let Some(results) = doc.get_element_by_id("hz-results") {
+            CAMERA_CHOICES.get().sync(s, &doc);
             results.set_inner_html(&measurements(s));
             DISPLAYED.set(Some(view(s)));
         }

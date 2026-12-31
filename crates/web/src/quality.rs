@@ -7,7 +7,7 @@ pub(crate) enum Device {
     Software,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Viewport {
     pub width: u32,
     pub height: u32,
@@ -106,9 +106,14 @@ impl Window {
     }
 }
 
+const SETTLE_MS: f64 = 120.0;
+
 pub(crate) struct Scaler {
     device: Device,
     phase: Option<Phase>,
+    viewport: Option<Viewport>,
+    resize_start: Option<f64>,
+    measured: bool,
     pub last_ms: f64,
     changed_at: Option<f64>,
     pixels: f64,
@@ -122,6 +127,9 @@ impl Scaler {
         Self {
             device,
             phase: None,
+            viewport: None,
+            resize_start: None,
+            measured: false,
             last_ms: 0.0,
             changed_at: None,
             pixels: 0.0,
@@ -135,6 +143,30 @@ impl Scaler {
         matches!(self.phase, Some(Phase::Motion | Phase::Probe))
     }
 
+    // Only consecutive layout frames can share an old preview. Commit on
+    // the first stable RAF, and periodically even during a continuous resize.
+    pub(crate) fn coalescing(&self) -> bool {
+        self.resize_start.is_some_and(|start| start < self.last_ms)
+    }
+
+    // The requested draw was cached, skipped or accumulating a static sky.
+    // Its interval isn't representative of either motion or playback.
+    pub(crate) fn unmeasured(&mut self) {
+        self.measured = false;
+    }
+
+    // A paused motion preview is worth accumulating only if its exact
+    // integer grid survives the transition. Compare the capped sizes, not DPR.
+    pub(crate) fn settle_at(&self, quality: usize, size: (u32, u32)) -> Option<f64> {
+        if !self.refining() {
+            return None;
+        }
+        let deadline = self.changed_at? + SETTLE_MS;
+        let view = self.viewport?;
+        let still = view.fit(self.target(view, quality, Phase::Paused));
+        (size != still).then_some(deadline)
+    }
+
     pub(crate) fn size(
         &mut self,
         view: Viewport,
@@ -144,8 +176,19 @@ impl Scaler {
         playing: bool,
     ) -> (u32, u32) {
         let dt = now - self.last_ms;
-        let previous_change = self.changed_at == Some(self.last_ms);
-        let recent = self.changed_at.is_some_and(|t| now - t < 120.0);
+        let previous_view = self.viewport.replace(view).filter(|old| *old != view);
+        let resized = previous_view.is_some();
+        self.resize_start = previous_view.map(|old| {
+            self.resize_start
+                .filter(|&start| now - start < SETTLE_MS && old.max_dimension == view.max_dimension)
+                .unwrap_or(now)
+        });
+        if resized {
+            self.changed_at = None;
+        }
+        let changed = changed && !resized;
+        let previous_change = self.measured && self.changed_at == Some(self.last_ms);
+        let recent = self.changed_at.is_some_and(|t| now - t < SETTLE_MS);
         // One nudge, a preset or a layout change needn't reallocate two sets
         // of targets. Switch on sustained input, including slow consecutive
         // submissions. Leave a large paused High map immediately on motion.
@@ -167,7 +210,9 @@ impl Scaler {
 
         // The RAF interval measures the PREVIOUS submission. Never charge a
         // cached relight, a resize/settle frame, or tab suspension to a pan.
-        if self.phase != Some(phase)
+        if !self.measured
+            || resized
+            || self.phase != Some(phase)
             || !(0.0..=2_000.0).contains(&dt)
             || (phase == Phase::Playback && changed)
         {
@@ -177,12 +222,17 @@ impl Scaler {
         } else if phase == Phase::Playback && !previous_change {
             self.window.record(&mut self.playback, now, dt, self.pixels);
         }
+        self.measured = !resized;
         self.phase = Some(phase);
         self.last_ms = now;
         if changed {
             self.changed_at = Some(now);
         }
+        self.pixels = self.target(view, quality, phase);
+        view.fit(self.pixels)
+    }
 
+    fn target(&self, view: Viewport, quality: usize, phase: Phase) -> f64 {
         let css = view.area();
         let (cap, floor): (f64, f64) = match (self.device, phase) {
             (_, Phase::Probe) => (16_000., 0.),
@@ -216,8 +266,7 @@ impl Scaler {
             Phase::Playback => ([1.0, 1.5, 1.75][quality], self.playback.ceiling),
             Phase::Paused => ([1.0, 1.5, 2.0][quality], None),
         };
-        self.pixels = view.target(density, cap.min(ceiling.unwrap_or(cap).max(floor)));
-        view.fit(self.pixels)
+        view.target(density, cap.min(ceiling.unwrap_or(cap).max(floor)))
     }
 }
 
@@ -297,6 +346,78 @@ mod tests {
                 assert_eq!(s.size(view, 1, now, false, true), expected);
             }
             now += 16.;
+        }
+    }
+
+    #[test]
+    fn continuous_layout_changes_never_train_the_camera_or_playback() {
+        for dpr_only in [false, true] {
+            let mut s = Scaler::new(Device::Desktop);
+            s.size(STAGE, 1, 0., false, true);
+            let mut view = STAGE;
+            for n in 1..=30 {
+                if dpr_only {
+                    view.dpr = 1.5 + f64::from(n) / 100.;
+                } else {
+                    view.width += 1;
+                }
+                s.size(view, 1, f64::from(n) * 40., !dpr_only, true);
+                if n == 2 {
+                    assert!(s.coalescing());
+                }
+            }
+            let mut fresh = Scaler::new(Device::Desktop);
+            for (now, changed) in [(1400., false), (1416., true), (1432., true)] {
+                assert_eq!(
+                    s.size(view, 1, now, changed, true),
+                    fresh.size(view, 1, now, changed, true)
+                );
+                assert!(!s.coalescing());
+            }
+        }
+        // At exactly the same cadence real camera motion should back off.
+        let mut pan = Scaler::new(Device::Desktop);
+        pan.size(STAGE, 1, 0., false, true);
+        for n in 1..=30 {
+            pan.size(STAGE, 1, f64::from(n) * 40., true, true);
+        }
+        assert!(pan.size(STAGE, 1, 1240., true, true).0 < STAGE.width);
+    }
+
+    #[test]
+    fn idle_ticks_dont_throttle_or_restore_relight_density() {
+        let mut s = Scaler::new(Device::Desktop);
+        let full = s.size(STAGE, 1, 0., false, true);
+        for n in 1..=30 {
+            s.unmeasured();
+            assert_eq!(s.size(STAGE, 1, 40. * f64::from(n), false, true), full);
+        }
+        let mut reduced = full;
+        for n in 31..=60 {
+            reduced = s.size(STAGE, 1, 40. * f64::from(n), false, true);
+        }
+        assert!(reduced.0 < full.0);
+        for n in 1..=480 {
+            s.unmeasured();
+            assert_eq!(
+                s.size(STAGE, 1, 2400. + 16. * f64::from(n), false, true),
+                reduced
+            );
+        }
+    }
+
+    #[test]
+    fn defer_only_jitter_that_would_be_discarded_on_settle() {
+        for quality in [0, 1] {
+            let mut s = Scaler::new(Device::Desktop);
+            let full = s.size(STAGE, quality, 0., false, false);
+            s.size(STAGE, quality, 16., true, false);
+            let moving = s.size(STAGE, quality, 32., true, false);
+            let quiet = s.size(STAGE, quality, 48., false, false);
+            assert_eq!(quiet, moving);
+            assert_eq!(s.settle_at(quality, quiet), (quality == 1).then_some(152.));
+            assert_eq!(s.size(STAGE, quality, 152., false, false), full);
+            assert_eq!(s.settle_at(quality, full), None);
         }
     }
 

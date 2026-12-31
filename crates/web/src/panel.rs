@@ -46,6 +46,7 @@ impl From<&State> for Frame {
 
 thread_local! {
     static LAST: Cell<Option<Frame>> = const { Cell::new(None) };
+    static RAY_VIEW: Cell<Option<Viewport>> = const { Cell::new(None) };
 }
 
 fn row(html: &mut String, id: &str, label: &str, value: impl fmt::Display) {
@@ -94,6 +95,16 @@ impl fmt::Display for Dial {
 }
 
 impl Dial {
+    fn spoken(&self) -> String {
+        let unit = match self.unit {
+            "°" => " degrees",
+            " r_g" => " gravitational radii",
+            "×" => " times",
+            unit => unit,
+        };
+        format!("{:.*}{unit}", self.precision, self.value)
+    }
+
     fn write(&self, html: &mut String) {
         let Self {
             key,
@@ -108,8 +119,9 @@ impl Dial {
             <output id='hz-{key}' for='dial-{key}' aria-live='off'>{self}</output>\
             <span class='dial-track'><svg aria-hidden='true' viewBox='0 0 200 6' preserveAspectRatio='none'>\
             <path d='M0 0v6M20 0v3M40 0v3M60 0v3M80 0v3M100 0v6M120 0v3M140 0v3M160 0v3M180 0v3M200 0v6'/></svg>\
-            <input type='range' id='dial-{key}' data-key='{key}' aria-label='{name}' \
-            min='{min}' max='{max}' step='{step}' value='{value}'></span></label>"
+            <input type='range' id='dial-{key}' data-key='{key}' aria-label='{name}' aria-valuetext='{}' \
+            min='{min}' max='{max}' step='{step}' value='{value}'></span></label>",
+            self.spoken()
         )
         .unwrap();
     }
@@ -126,6 +138,7 @@ impl Dial {
             if (slider.value_as_number() - self.value).abs() > self.limits[2] * 0.5 {
                 slider.set_value_as_number(self.value);
             }
+            let _ = slider.set_attribute("aria-valuetext", &self.spoken());
             text(doc, self.key, self);
         }
     }
@@ -253,10 +266,13 @@ fn group(html: &mut String, name: &str, key: &str, selected: &str, options: &[(&
         };
         write!(
             html,
-            "<button type='button' {attrs} data-action='set' data-key='{key}' \
-            data-value='{value}'>{label}</button>"
+            "<button type='button' {attrs} data-action='set' data-key='{key}' data-value='{value}'"
         )
         .unwrap();
+        if key == "mass" {
+            write!(html, " aria-label='{label} solar masses'").unwrap();
+        }
+        write!(html, ">{label}</button>").unwrap();
     }
     html.push_str("</div>");
 }
@@ -767,7 +783,8 @@ pub fn update(s: &State) {
         }
     }
     if frame.traced && frame.rotation != last.rotation {
-        project(s);
+        rotation(frame.rotation).sync(&doc, &rotation(last.rotation));
+        sync_projection(s, &doc, true);
     }
     if s.mode == "experiments" {
         return;
@@ -833,6 +850,52 @@ fn sample_values(p: &Sample, mut emit: impl FnMut(&str, &str, fmt::Arguments<'_>
     }
 }
 
+fn closest_sample(trace: &Trace) -> Option<usize> {
+    trace
+        .points
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.r.total_cmp(&b.1.r))
+        .map(|(i, _)| i + 1)
+}
+
+fn sample_text(n: usize, count: usize, point: &Sample) -> String {
+    format!("{n} of {count}, radius {:.6} gravitational radii", point.r)
+}
+
+fn sample_controls(html: &mut String, n: usize, closest: usize, count: usize, point: &Sample) {
+    let disabled = if count == 1 { " disabled" } else { "" };
+    write!(
+        html,
+        "<label class='field' for='dial-sample'><span>Ray sample</span>\
+        <output id='hz-sample' for='dial-sample' aria-live='off'>{n} / {count}</output>\
+        <input id='dial-sample' type='range' data-key='sample' aria-label='Ray sample' \
+        aria-valuetext='{}' min='1' max='{count}' step='1' value='{n}'{disabled}></label>",
+        sample_text(n, count, point)
+    )
+    .unwrap();
+    if count == 1 {
+        return;
+    }
+    html.push_str(
+        "<div class='sample-jumps group' role='group' aria-label='Jump to a ray sample'>",
+    );
+    for (number, label) in [(1, "Camera"), (closest, "Closest"), (count, "Last point")] {
+        let detail = if number == closest && closest == 1 {
+            "Camera and closest sample coincide"
+        } else if number == closest && closest == count {
+            "Closest sample and last point coincide"
+        } else if number == closest {
+            "Minimum stored radius"
+        } else {
+            label
+        };
+        write!(html, "<button type='button' class='button' data-action='set' data-key='sample' \
+            data-value='{number}' aria-controls='dial-sample' title='{detail} · {number} of {count}'>{label}</button>").unwrap();
+    }
+    html.push_str("</div>");
+}
+
 fn inspector(html: &mut String, s: &State, trace: &Trace) {
     html.push_str("<div id='hz-trace'><section class='section'><h2>Photon inspector</h2>");
     row(
@@ -851,21 +914,13 @@ fn inspector(html: &mut String, s: &State, trace: &Trace) {
     if let Some([u, v]) = s.selected {
         row(html, "", "Image (u, v)", format_args!("{u:.4}, {v:.4}"));
     }
-    if let Some((index, p)) = trace
-        .points
-        .iter()
-        .enumerate()
-        .min_by(|a, b| a.1.r.total_cmp(&b.1.r))
-    {
-        let view = Projection::new(s);
-        view.write(html, trace, p);
+    if let Some(closest) = closest_sample(trace) {
+        let n = s.ray_sample.unwrap_or(closest);
+        let point = &trace.points[n - 1];
+        Projection::new(s).write(html, trace, point);
         rotation(s.rotation).write(html);
-        let count = trace.points.len();
-        write!(html, "<label class='field' for='dial-sample'><span>Ray sample</span>\
-            <output id='hz-sample' for='dial-sample' aria-live='off'>{index} / {count}</output>\
-            <input id='dial-sample' type='range' data-key='sample' aria-label='Ray sample' min='1' max='{count}' step='1' value='{index}'></label>", index=index+1).unwrap();
-        html.push_str("<p class='hint'>The square marks the camera, the ring the selected sample. The dashed ellipse marks the ISCO. The view expands for distant samples.</p>");
-        sample_values(p, |id, label, v| row(html, id, label, v));
+        sample_controls(html, n, closest, trace.points.len(), point);
+        sample_values(point, |id, label, v| row(html, id, label, v));
     }
     if trace.fate == Fate::Escaped {
         row(
@@ -929,17 +984,55 @@ struct Projection {
     spin: f64,
     angle: f64,
     tilt: (f64, f64),
-    extent: f64,
+    horizon: (f64, f64),
+    disk: f64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
+    x: f64,
+    y: f64,
+    scale: f64,
+}
+
+impl Viewport {
+    fn transform(self) -> String {
+        format!(
+            "translate({:.5} {:.5}) scale({})",
+            self.x, self.y, self.scale
+        )
+    }
+
+    fn marker(self, (x, y): (f64, f64)) -> String {
+        format!(
+            "translate({:.5} {:.5})",
+            self.x + x * self.scale,
+            self.y + y * self.scale
+        )
+    }
+
+    fn width(self) -> String {
+        let width = 260.0 / self.scale;
+        if width >= 10_000.0 {
+            format!("{width:.3e} r_g")
+        } else {
+            format!("{width:.2} r_g")
+        }
+    }
 }
 
 impl Projection {
     fn new(s: &State) -> Self {
         let spin = s.cam.spin;
+        let tilt = 32.0_f64.to_radians().sin_cos();
+        let r = horizon(spin);
+        let rx = r.hypot(spin);
         Self {
             spin,
             angle: s.rotation.to_radians() - s.cam.azimuth,
-            tilt: 32.0_f64.to_radians().sin_cos(),
-            extent: s.cam.radius.max(1.25 * isco(spin)),
+            tilt,
+            horizon: (rx, (rx * tilt.0).hypot(r * tilt.1)),
+            disk: isco(spin).hypot(spin),
         }
     }
 
@@ -963,67 +1056,91 @@ impl Projection {
         d
     }
 
-    fn scale(&self, p: &Sample) -> f64 {
-        76.0 / self.extent.max(p.r).hypot(self.spin)
-    }
-
-    fn marker(&self, p: &Sample, scale: f64) -> String {
-        let (x, y) = self.position(p);
-        format!("translate({:.4} {:.4})", x * scale, y * scale)
+    // Fit projected positions, not a sphere as large as the farthest radius.
+    // Keep the two reference ellipses visible and use one scale on both axes.
+    fn fit(&self, (cx, cy): (f64, f64), (px, py): (f64, f64)) -> Viewport {
+        let ry = (self.disk * self.tilt.0).max(self.horizon.1);
+        let left = (-self.disk).min(cx).min(px);
+        let right = self.disk.max(cx).max(px);
+        let top = (-ry).min(cy).min(py);
+        let bottom = ry.max(cy).max(py);
+        // A 12-unit inset protects the fixed-size markers in the 260 × 148 view.
+        let scale = (236.0 / (right - left)).min(124.0 / (bottom - top));
+        Viewport {
+            x: -0.5 * (left + right) * scale,
+            y: -0.5 * (top + bottom) * scale,
+            scale,
+        }
     }
 
     fn write(&self, html: &mut String, trace: &Trace, point: &Sample) {
-        let r = horizon(self.spin);
-        let rx = r.hypot(self.spin);
-        let ry = (rx * self.tilt.0).hypot(r * self.tilt.1);
-        let disk = isco(self.spin).hypot(self.spin);
-        let scale = self.scale(point);
-        write!(html, "<svg class='plot' viewBox='-130 -86 260 172' overflow='hidden' role='img' \
-            aria-label='Rotatable coordinate projection of the traced photon, horizon and inner disk edge'>\
-            <g id='hz-world' transform='scale({scale})'>\
-            <ellipse rx='{disk}' ry='{}' fill='none' stroke='var(--muted)' stroke-dasharray='3 4' vector-effect='non-scaling-stroke'/>\
-            <ellipse rx='{rx}' ry='{ry}' fill='var(--ground)' stroke='var(--secondary)' vector-effect='non-scaling-stroke'/>\
-            <path id='hz-path' data-angle='{}' d='{}' fill='none' stroke='var(--accent)' stroke-width='1.7' vector-effect='non-scaling-stroke'/></g>\
-            <rect id='hz-origin' x='-3' y='-3' width='6' height='6' fill='var(--ink)' transform='{}'/>\
-            <circle id='hz-marker' r='4.5' stroke='var(--ink)' stroke-width='1.5' fill='none' transform='{}'/></svg>",
-            disk * self.tilt.0, self.angle, self.path(trace), self.marker(&trace.points[0], scale), self.marker(point, scale)).unwrap();
+        let (rx, ry) = self.horizon;
+        let disk = self.disk;
+        let camera = self.position(&trace.points[0]);
+        let marker = self.position(point);
+        let viewport = self.fit(camera, marker);
+        RAY_VIEW.set(Some(viewport));
+        write!(html, "<svg class='plot' viewBox='-130 -74 260 148' overflow='hidden' role='img' \
+            aria-label='Coordinate projection of the photon path, horizon and equatorial ISCO'>\
+            <g id='hz-world' transform='{}'>\
+            <ellipse rx='{disk}' ry='{}' fill='none' stroke='var(--muted)' stroke-width='1.3' stroke-dasharray='4 3' vector-effect='non-scaling-stroke'/>\
+            <ellipse rx='{rx}' ry='{ry}' fill='var(--raised)' stroke='var(--secondary)' stroke-width='1.4' vector-effect='non-scaling-stroke'/>\
+            <path id='hz-path' d='{}' fill='none' stroke='var(--accent)' stroke-width='2' stroke-linejoin='round' vector-effect='non-scaling-stroke'/></g>\
+            <rect id='hz-origin' x='-4' y='-4' width='8' height='8' fill='var(--ink)' stroke='var(--ground)' transform='{}'/>\
+            <use href='#hz-marker' stroke='var(--ground)' stroke-width='4'/>\
+            <g stroke='var(--ink)' stroke-width='1.8'><circle id='hz-marker' r='6.5' fill='none' transform='{}'/></g></svg>",
+            viewport.transform(), disk * self.tilt.0, self.path(trace), viewport.marker(camera), viewport.marker(marker)).unwrap();
+        html.push_str("<div class='ray-key'>\
+            <span><svg width='14' height='14' aria-hidden='true'><rect x='3' y='3' width='8' height='8' fill='var(--ink)'/></svg>Camera</span>\
+            <span><svg width='14' height='14' aria-hidden='true'><circle cx='7' cy='7' r='5' stroke='var(--ink)' stroke-width='1.8' fill='none'/></svg>Sample</span>\
+            <span><svg width='14' height='14' aria-hidden='true'><ellipse cx='7' cy='7' rx='6' ry='5' stroke='var(--secondary)' stroke-width='1.4' fill='var(--raised)'/></svg>Horizon</span>\
+            <span><svg width='14' height='14' aria-hidden='true'><path d='M0 7h14' stroke='var(--muted)' stroke-width='1.3' stroke-dasharray='4 3'/></svg>ISCO</span></div>");
+        row(html, "ray-width", "Projected width", viewport.width());
     }
 }
 
-// Called directly by the sample slider and by update() when rotation changes.
-// Scrubbing a sample moves two markers and the viewport, not every path vertex.
-pub fn project(s: &State) {
+// Only rotation changes the path vertices. Moving the sample within the same
+// frame changes just the cursor and its readings.
+fn sync_projection(s: &State, doc: &Document, rotated: bool) {
     let Some(trace) = &s.trace else { return };
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+    let Some(n) = s.ray_sample.or_else(|| closest_sample(trace)) else {
         return;
     };
-    let Some(slider) = input(&doc, "sample") else {
-        return;
-    };
-    let n = slider.value_as_number() as usize;
-    let Some(point) = trace.points.get(n.saturating_sub(1)) else {
-        return;
-    };
+    let point = &trace.points[n - 1];
     let view = Projection::new(s);
-    let scale = view.scale(point);
-    if let Some(path) = doc.get_element_by_id("hz-path") {
-        let angle = view.angle.to_string();
-        if path.get_attribute("data-angle").as_deref() != Some(angle.as_str()) {
-            let _ = path.set_attribute("d", &view.path(trace));
-            let _ = path.set_attribute("data-angle", &angle);
-            text(&doc, "rotation", rotation(s.rotation));
+    let camera = view.position(&trace.points[0]);
+    let marker = view.position(point);
+    let viewport = view.fit(camera, marker);
+    let previous = RAY_VIEW.replace(Some(viewport));
+    if rotated {
+        attr(doc, "hz-path", "d", &view.path(trace));
+    } else {
+        let count = trace.points.len();
+        attr(
+            doc,
+            "dial-sample",
+            "aria-valuetext",
+            &sample_text(n, count, point),
+        );
+        text(doc, "sample", format_args!("{n} / {count}"));
+        sample_values(point, |id, _, v| text(doc, id, v));
+    }
+    if previous != Some(viewport) {
+        attr(doc, "hz-world", "transform", &viewport.transform());
+        if previous.is_none_or(|old| old.scale != viewport.scale) {
+            text(doc, "ray-width", viewport.width());
         }
     }
-    attr(&doc, "hz-world", "transform", &format!("scale({scale})"));
-    attr(
-        &doc,
-        "hz-origin",
-        "transform",
-        &view.marker(&trace.points[0], scale),
-    );
-    attr(&doc, "hz-marker", "transform", &view.marker(point, scale));
-    text(&doc, "sample", format_args!("{n} / {}", trace.points.len()));
-    sample_values(point, |id, _, v| text(&doc, id, v));
+    if rotated || previous != Some(viewport) {
+        attr(doc, "hz-origin", "transform", &viewport.marker(camera));
+    }
+    attr(doc, "hz-marker", "transform", &viewport.marker(marker));
+}
+
+pub fn project(s: &State) {
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        sync_projection(s, &doc, false);
+    }
 }
 
 pub fn overlay(s: &State, aspect: f64) -> String {

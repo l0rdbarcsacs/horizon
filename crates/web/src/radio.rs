@@ -8,11 +8,12 @@ use horizon_radio::{
 use std::{cell::RefCell, fmt::Write, rc::Rc};
 use wasm_bindgen::{closure::Closure, JsCast, UnwrapThrowExt};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{Element, File, HtmlInputElement};
+use web_sys::{Element, File, HtmlElement, HtmlInputElement};
 
 const ATLAS: &[u8] = include_bytes!("../../radio/data/kerr.bin");
 // Independent of the simulator's noise stream, also for imported data.
 const SAMPLER_SEED: u32 = 2027;
+const READING: &str = "Reading local visibility data…";
 
 #[derive(Clone, Copy, PartialEq)]
 struct View {
@@ -35,27 +36,38 @@ impl From<&State> for View {
 
 struct Fit {
     draws: usize,
+    warmup: usize,
     posterior: Posterior,
     residual: Image,
 }
 
+// Provenance is local to the view, never part of an observation or its exports.
+enum Origin {
+    Simulation(Settings, Image),
+    File(String),
+}
+
 struct Dataset {
-    // With external data this is only the snapshot of the controls at import.
-    settings: Settings,
     obs: Rc<Observation>,
-    injection: Option<Image>,
+    origin: Origin,
     imaging: Option<(usize, Reconstruction)>,
     fit: Option<Fit>,
 }
 
 impl Dataset {
-    fn new(settings: Settings, obs: Observation, injection: Option<Image>) -> Self {
+    fn new(obs: Observation, origin: Origin) -> Self {
         Self {
-            settings,
             obs: Rc::new(obs),
-            injection,
+            origin,
             imaging: None,
             fit: None,
+        }
+    }
+
+    fn simulation(&self) -> Option<(&Settings, &Image)> {
+        match &self.origin {
+            Origin::Simulation(settings, image) => Some((settings, image)),
+            Origin::File(_) => None,
         }
     }
 }
@@ -76,6 +88,8 @@ enum Job {
 struct Lab {
     view: Option<View>,
     data: Option<Dataset>,
+    file_error: Option<String>,
+    panel_pending: bool,
     // The public baselines do not depend on the simulated array or noise.
     comparison: Option<(Source, Vec<eht::Bin>)>,
     generation: u64,
@@ -83,7 +97,7 @@ struct Lab {
     frame_pending: bool,
     paint_first: bool,
     // Between the sampler and back-projection. Dropped on invalidation.
-    sampled: Option<Posterior>,
+    sampled: Option<(Posterior, usize)>,
 }
 
 thread_local! {
@@ -109,7 +123,7 @@ fn flag(element: &Element, name: &str, on: bool) {
 }
 
 pub(crate) fn imported() -> bool {
-    LAB.with_borrow(Lab::imported)
+    LAB.with_borrow(|lab| lab.active_file().is_some())
 }
 
 pub(crate) fn leave() {
@@ -122,12 +136,20 @@ pub(crate) fn leave() {
 pub(crate) fn update(s: &State) {
     let view = View::from(s);
     LAB.with_borrow_mut(|lab| {
+        // The rail may have been rebuilt even if the selected value didn't change.
+        if lab.panel_pending {
+            lab.sync_file();
+        }
         if lab.view == Some(view) {
             return;
         }
-        let old = lab.view;
-        lab.cancel();
-        lab.view = Some(view);
+        let old = lab.view.replace(view);
+        // A file read is independent of CLEAN, draws and the selected radio tab.
+        // Only a newer file, reset or leaving radio should retire its generation.
+        let reading = lab.job == Job::Read;
+        if !reading {
+            lab.cancel();
+        }
         if old.is_none_or(|prev| prev.oracle != view.oracle) {
             mount(view.oracle);
         } else {
@@ -136,22 +158,54 @@ pub(crate) fn update(s: &State) {
         if lab
             .data
             .as_ref()
-            .is_some_and(|data| data.settings != view.settings)
+            .and_then(Dataset::simulation)
+            .is_some_and(|(settings, _)| *settings != view.settings)
         {
             lab.data = None;
         }
-        if let Some(data) = &mut lab.data {
-            data.fit = data.fit.take().filter(|fit| fit.draws == view.draws);
+        if let Some(data) = lab
+            .data
+            .as_mut()
+            .filter(|data| data.fit.as_ref().is_some_and(|fit| fit.draws != view.draws))
+        {
+            data.fit = None;
         }
-        lab.refresh();
+        if reading {
+            node("radio-body").set_text_content(None);
+            lab.busy(READING);
+        } else {
+            lab.refresh();
+        }
     });
 }
 
 impl Lab {
-    fn imported(&self) -> bool {
-        self.data
-            .as_ref()
-            .is_some_and(|data| data.injection.is_none())
+    fn active_file(&self) -> Option<&str> {
+        match &self.data.as_ref()?.origin {
+            Origin::File(name) => Some(name),
+            Origin::Simulation(..) => None,
+        }
+    }
+
+    fn sync_file(&mut self) {
+        self.panel_pending = false;
+        let file = self.active_file();
+        for id in ["radio-source", "radio-array", "radio-stations"] {
+            flag(&node(id), "hidden", file.is_some());
+        }
+        flag(&node("radio-external"), "hidden", file.is_none());
+        node("radio-active-file").set_text_content(file);
+        error("radio-file-error", self.file_error.as_deref());
+        node("radio-file")
+            .set_attribute(
+                "aria-invalid",
+                if self.file_error.is_some() {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .unwrap_throw();
     }
 
     fn cancel(&mut self) {
@@ -161,12 +215,7 @@ impl Lab {
     }
 
     fn refresh(&mut self) {
-        let external = self.imported();
-        for id in ["radio-source", "radio-array", "radio-stations"] {
-            flag(&node(id), "hidden", external);
-        }
-        flag(&node("radio-external"), "hidden", !external);
-        flag(&node("radio-error"), "hidden", true);
+        error("radio-error", self.file_error.as_deref());
         node("radio-body").set_text_content(None);
         self.advance();
     }
@@ -183,7 +232,7 @@ impl Lab {
                 "Imaging the baselines and restoring the CLEAN map…",
             );
         } else if !view.oracle
-            && data.injection.is_some()
+            && data.simulation().is_some()
             && data.obs.target == Target::M87
             && self
                 .comparison
@@ -195,24 +244,52 @@ impl Lab {
                 "Comparing M87* with the public EHT amplitudes…",
             );
         } else {
-            self.finish();
+            let message = if self.job == Job::Residual {
+                if data
+                    .fit
+                    .as_ref()
+                    .is_some_and(|fit| !fit.posterior.converged)
+                {
+                    "Fit complete. Intervals are provisional."
+                } else {
+                    "Fit complete."
+                }
+            } else if self.file_error.is_some() {
+                "Import failed. Check the file in Controls."
+            } else if self.job == Job::Read {
+                "Observation loaded."
+            } else {
+                ""
+            };
+            self.finish(message);
         }
     }
 
     fn busy(&self, message: &str) {
         let busy = self.job != Job::Idle;
+        flag(&node("radio-busy"), "hidden", message.is_empty());
         node("radio-status").set_text_content(Some(message));
+        let progress = node("radio-progress");
+        // Only the sampler reports a denominator. Other phases are indeterminate.
+        if self.job == Job::Fit {
+            progress.set_attribute("value", "0").unwrap_throw();
+        } else {
+            progress.remove_attribute("value").unwrap_throw();
+        }
+        flag(&progress, "hidden", !busy);
         node("radio-body")
             .set_attribute("aria-busy", if busy { "true" } else { "false" })
             .unwrap_throw();
         if self.view.unwrap().oracle {
             let button = node("oracle-run");
             let fitting = matches!(self.job, Job::Fit | Job::Residual);
-            flag(
-                &button,
-                "disabled",
-                (busy && !fitting) || self.data.is_none(),
-            );
+            let disabled = (busy && !fitting) || self.data.is_none();
+            if disabled && button.matches(":focus-visible").unwrap_throw() {
+                let _ = node("radio-tab-oracle")
+                    .unchecked_into::<HtmlElement>()
+                    .focus();
+            }
+            flag(&button, "disabled", disabled);
             button.set_text_content(Some(if fitting {
                 "Cancel fit"
             } else if self.data.as_ref().is_some_and(|data| data.fit.is_some()) {
@@ -262,8 +339,8 @@ impl Lab {
         match self.compute() {
             Ok(()) => self.advance(),
             Err(message) => {
-                self.finish();
-                show_error(&message);
+                self.finish("Calculation failed. See details at the top of the observation.");
+                error("radio-error", Some(&message));
             }
         }
     }
@@ -272,7 +349,7 @@ impl Lab {
         let view = self.view.unwrap();
         if self.job == Job::Observe {
             let (image, obs) = array::observe(&view.settings)?;
-            self.data = Some(Dataset::new(view.settings, obs, Some(image)));
+            self.data = Some(Dataset::new(obs, Origin::Simulation(view.settings, image)));
             return Ok(());
         }
         let data = self.data.as_mut().unwrap();
@@ -286,10 +363,11 @@ impl Lab {
                 self.comparison = Some((source, eht::comparison(source)));
             }
             Job::Residual => {
-                let posterior = self.sampled.take().unwrap();
+                let (posterior, warmup) = self.sampled.take().unwrap();
                 let residual = imaging::residual_map(&data.obs, &posterior.residuals);
                 data.fit = Some(Fit {
                     draws: view.draws,
+                    warmup,
                     posterior,
                     residual,
                 });
@@ -299,17 +377,18 @@ impl Lab {
         Ok(())
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, message: &str) {
         self.job = Job::Idle;
-        self.busy("");
+        self.busy(message);
         if let Some(data) = &self.data {
             let comparison = self
                 .comparison
                 .as_ref()
                 .filter(|(source, _)| {
-                    data.injection.is_some()
-                        && data.obs.target == Target::M87
-                        && *source == data.settings.source
+                    data.obs.target == Target::M87
+                        && data
+                            .simulation()
+                            .is_some_and(|(settings, _)| *source == settings.source)
                 })
                 .map(|(_, bins)| bins.as_slice());
             node("radio-body").set_inner_html(&results(data, self.view.unwrap(), comparison));
@@ -322,21 +401,29 @@ impl Lab {
 // Keep the observation alive across paints without holding the Lab borrow.
 // A change of target, imported file, mode or explicit cancellation retires it.
 async fn fit(obs: Rc<Observation>, draws: usize, generation: u64) {
+    let mut total_steps = 0;
     let result = async {
         let atlas = Atlas::new(ATLAS)?;
         let window = web_sys::window().unwrap_throw();
         let clock = window.performance().unwrap_throw();
         let mut deadline = clock.now() + 7.;
+        let status = node("radio-status");
+        let progress = node("radio-progress");
         let mut announced = 0;
         oracle::fit_cooperative(&obs, &atlas, SAMPLER_SEED, draws, async |done, total| {
+            if done == 0 {
+                total_steps = total;
+            }
             if clock.now() < deadline {
                 return Ok(());
             }
-            let percent = done * 10 / total * 10;
-            if percent > announced {
+            let percent = done * 100 / total;
+            if percent / 10 > announced / 10 {
                 announced = percent;
-                node("radio-status")
-                    .set_text_content(Some(&format!("Sampling four chains · {percent}%")));
+                status.set_text_content(Some(&format!("Sampling four chains · {percent}%")));
+                progress
+                    .set_attribute("value", &percent.to_string())
+                    .unwrap_throw();
             }
             let paint = js_sys::Promise::new(&mut |resolve, _| {
                 window.request_animation_frame(&resolve).unwrap_throw();
@@ -357,22 +444,25 @@ async fn fit(obs: Rc<Observation>, draws: usize, generation: u64) {
         }
         match result {
             Ok(posterior) => {
-                lab.sampled = Some(posterior);
+                // Checkpoint totals include warmup; samples contain retained draws only.
+                let chains = posterior.samples.len() / draws;
+                let warmup = total_steps / chains - draws;
+                lab.sampled = Some((posterior, warmup));
                 lab.start(Job::Residual, "Projecting visibility residuals…");
             }
             Err(message) => {
-                lab.finish();
-                show_error(&message);
+                lab.job = Job::Idle;
+                lab.busy("Fit failed. See details at the top of the observation.");
+                error("radio-error", Some(&message));
             }
         }
     });
 }
 
-fn show_error(message: &str) {
-    let error = node("radio-error");
-    error.set_text_content(Some(message));
-    flag(&error, "hidden", false);
-    notice(message);
+fn error(id: &str, message: Option<&str>) {
+    let error = node(id);
+    flag(&error, "hidden", message.is_none());
+    error.set_text_content(message);
 }
 
 pub(crate) fn load(file: File, s: &State) {
@@ -382,8 +472,11 @@ pub(crate) fn load(file: File, s: &State) {
         .set_value("");
     let generation = LAB.with_borrow_mut(|lab| {
         lab.cancel();
-        flag(&node("radio-error"), "hidden", true);
-        lab.start(Job::Read, "Reading local visibility data…");
+        if lab.file_error.take().is_some() {
+            lab.sync_file();
+        }
+        error("radio-error", None);
+        lab.start(Job::Read, READING);
         lab.generation
     });
     spawn_local(async move {
@@ -404,13 +497,32 @@ pub(crate) fn load(file: File, s: &State) {
             }
             match text.and_then(|text| parse(&text)) {
                 Ok(obs) => {
-                    lab.data = Some(Dataset::new(lab.view.unwrap().settings, obs, None));
+                    lab.data = Some(Dataset::new(obs, Origin::File(file.name())));
+                    lab.sync_file();
                     lab.refresh();
                 }
-                Err(message) => {
-                    // An invalid replacement never destroys a usable observation.
-                    lab.advance();
-                    show_error(&message);
+                Err(reason) => {
+                    // File.name is the browser's basename. Both names and the
+                    // validation reason go to text nodes only, even after a remount.
+                    let mut message = format!("“{}” was not loaded. {reason}.", file.name());
+                    if let Some(active) = lab.active_file() {
+                        write!(message, " Fits and exports still use “{active}”.").unwrap();
+                    } else {
+                        message.push_str(" The simulation is still selected.");
+                    }
+                    lab.file_error = Some(message);
+                    lab.sync_file();
+                    error("radio-error", lab.file_error.as_deref());
+                    if node("radio-body").has_child_nodes() {
+                        lab.job = Job::Idle;
+                        lab.busy(if lab.data.is_some() {
+                            "Import failed. Previous observation unchanged."
+                        } else {
+                            "Import failed. No observation loaded."
+                        });
+                    } else {
+                        lab.advance();
+                    }
                 }
             }
         });
@@ -435,12 +547,14 @@ pub(crate) fn action(name: &str, s: &State) {
         if name == "radio-reset" {
             lab.cancel();
             lab.data = None;
+            lab.file_error = None;
+            lab.sync_file();
             lab.refresh();
             return;
         }
         if name == "radio-fit" && matches!(lab.job, Job::Fit | Job::Residual) {
             lab.cancel();
-            lab.busy("");
+            lab.busy("Fit cancelled.");
             return;
         }
         if lab.job != Job::Idle {
@@ -455,7 +569,7 @@ pub(crate) fn action(name: &str, s: &State) {
             if data.fit.is_some() {
                 node("oracle-result").scroll_into_view();
             } else {
-                flag(&node("radio-error"), "hidden", true);
+                error("radio-error", lab.file_error.as_deref());
                 lab.start(Job::Fit, "Sampling four independent chains…");
             }
         } else if let Err(message) = export(name, data) {
@@ -523,27 +637,50 @@ fn export(name: &str, data: &Dataset) -> Result<(), &'static str> {
 }
 
 fn mount(oracle: bool) {
-    let title = if oracle { "Oracle" } else { "Observatory" };
-    let primary = if oracle {
-        "<button type='button' class='radio-primary' id='oracle-run' data-action='radio-fit' disabled>Fit model</button>"
-    } else {
-        "<button type='button' class='radio-primary' data-action='mode' data-value='oracle'>Open Oracle</button>"
-    };
     let stage = node("radio-stage");
-    stage.set_inner_html(&format!(
-        "<header class='radio-head'><h2>{title}</h2><nav class='radio-tabs' aria-label='Observatory views'>\
-         <button type='button' data-action='mode' data-value='observatory' aria-pressed='{}'>Array</button>\
-         <button type='button' data-action='mode' data-value='oracle' aria-pressed='{oracle}'>Oracle</button>\
-         <button type='button' data-action='mode' data-value='sky' aria-pressed='false'>Live sky</button>\
-         </nav>{primary}</header><div id='radio-status' role='status'></div>\
-         <div id='radio-error' class='radio-error' role='alert' hidden></div><div id='radio-body'></div>", !oracle
-    ));
-    stage.set_scroll_top(0);
+    // Keep the native tab and primary button nodes: keyboard focus survives a
+    // view change without a scroll or a focus transfer from the controls rail.
+    if stage.first_element_child().is_none() {
+        stage.set_inner_html(
+            "<header class='radio-head'><h2 id='radio-title'></h2><nav class='radio-tabs' aria-label='Observatory views'>\
+             <button type='button' id='radio-tab-array' data-action='mode' data-value='observatory'>Array</button>\
+             <button type='button' id='radio-tab-oracle' data-action='mode' data-value='oracle'>Oracle</button>\
+             <button type='button' data-action='mode' data-value='sky' aria-pressed='false'>Live sky</button>\
+             </nav><button type='button' class='radio-primary'></button>\
+             <div id='radio-busy' hidden><span id='radio-status' role='status'></span>\
+             <progress id='radio-progress' max='100' aria-labelledby='radio-status' hidden></progress></div></header>\
+             <div id='radio-error' class='radio-error' role='alert' hidden></div><div id='radio-body'></div>",
+        );
+    }
+    node("radio-title").set_text_content(Some(if oracle { "Oracle" } else { "Observatory" }));
+    node("radio-tab-array")
+        .set_attribute("aria-pressed", if oracle { "false" } else { "true" })
+        .unwrap_throw();
+    node("radio-tab-oracle")
+        .set_attribute("aria-pressed", if oracle { "true" } else { "false" })
+        .unwrap_throw();
+    let primary = stage
+        .query_selector(".radio-primary")
+        .unwrap_throw()
+        .unwrap_throw();
+    if oracle {
+        primary.set_id("oracle-run");
+        primary
+            .set_attribute("data-action", "radio-fit")
+            .unwrap_throw();
+        primary.remove_attribute("data-value").unwrap_throw();
+    } else {
+        primary.remove_attribute("id").unwrap_throw();
+        primary.remove_attribute("disabled").unwrap_throw();
+        primary.set_attribute("data-action", "mode").unwrap_throw();
+        primary.set_attribute("data-value", "oracle").unwrap_throw();
+        primary.set_text_content(Some("Open Oracle"));
+    }
 }
 
 fn results(data: &Dataset, view: View, comparison: Option<&[eht::Bin]>) -> String {
     let obs = &data.obs;
-    let origin = if data.injection.is_some() {
+    let origin = if data.simulation().is_some() {
         "Simulated"
     } else {
         "Imported"
@@ -559,10 +696,11 @@ fn results(data: &Dataset, view: View, comparison: Option<&[eht::Bin]>) -> Strin
          <div><dt>{origin} target</dt><dd>{}</dd></div>\
          <div><dt>Frequency</dt><dd>{} GHz</dd></div>\
          <div><dt>Visibilities</dt><dd>{}</dd></div>\
-         <div><dt>Max baseline</dt><dd>{longest:.2} Gλ</dd></div></dl>",
+         <div><dt>Max baseline</dt><dd>{} Gλ</dd></div></dl>",
         obs.target.name(),
         frequency.trim_end_matches('0').trim_end_matches('.'),
-        obs.samples.len()
+        obs.samples.len(),
+        plots::measured(longest, 2)
     );
     if view.oracle {
         if let Some(fit) = &data.fit {
@@ -572,13 +710,19 @@ fn results(data: &Dataset, view: View, comparison: Option<&[eht::Bin]>) -> Strin
                 Four chains retain {} draws each. The likelihood uses neither an injected source nor a CLEAN map.</p>", view.draws).unwrap();
             measurements(&mut html, obs);
         }
-        let scale = obs.target.mass_scale();
-        write!(html, "<p class='radio-note'>Kerr disk, 1 Jy compact flux at {} pc. Prior bounds: {}–{} M⊙, \
-            spin −0.9 to +0.9, inclination 15°–85°. Uncertainties include a model interpolation floor.</p>",
-            obs.target.distance_pc(), compact_mass(scale * 0.7, obs.target), compact_mass(scale * 1.3, obs.target)).unwrap();
+        write!(
+            html,
+            "<p class='radio-note'>Kerr disk, 1 Jy compact flux at {} pc. ",
+            obs.target.distance_pc()
+        )
+        .unwrap();
+        if data.fit.is_none() {
+            prior_bounds(&mut html, obs.target);
+        }
+        html.push_str("Uncertainties include a model interpolation floor.</p>");
     } else {
         if let Some((_, recon)) = &data.imaging {
-            maps(&mut html, data.injection.as_ref(), recon);
+            maps(&mut html, data.simulation().map(|(_, image)| image), recon);
         }
         measurements(&mut html, obs);
         if let Some(bins) = comparison {
@@ -686,6 +830,18 @@ fn compact_mass(value: f64, target: Target) -> String {
     format!("{:.3} × {unit}", value / scale)
 }
 
+fn prior_bounds(html: &mut String, target: Target) {
+    let (scale, unit) = mass_units(target);
+    let mass = target.mass_scale() / scale;
+    write!(
+        html,
+        "Prior bounds: mass {:.3}–{:.3} × {unit} M⊙, spin −0.9 to +0.9, inclination 15°–85°. ",
+        0.7 * mass,
+        1.3 * mass
+    )
+    .unwrap();
+}
+
 fn interval(
     html: &mut String,
     label: &str,
@@ -693,8 +849,18 @@ fn interval(
     scale: f64,
     digits: usize,
     r_hat: f64,
+    [min, max]: [f64; 2],
 ) {
-    write!(html, "<tr><th scope='row'>{label}</th><td>{:.digits$}</td><td>{:.digits$} to {:.digits$}</td><td>{r_hat:.3}</td></tr>",
+    // Use the unrounded physical coordinates, not the cropped corner-plot range.
+    let position = |v: f64| 100. * (v - min) / (max - min);
+    let [low, median, high] = [value.low, value.median, value.high].map(position);
+    write!(html, "<tr><th scope='row'>{label}</th><td>{:.digits$}</td><td>{:.digits$} to {:.digits$}\
+        <svg class='interval-band' aria-hidden='true' viewBox='0 0 100 10' preserveAspectRatio='none' fill='none'>\
+        <path d='M0 5H100' stroke='var(--track)'/>\
+        <path d='M{low:.4} 5H{high:.4}' stroke='var(--accent)' stroke-width='2'/>\
+        <path d='M{low:.4} 2V8M{high:.4} 2V8' stroke='var(--accent)' vector-effect='non-scaling-stroke'/>\
+        <path d='M{median:.4} 0V10' stroke='var(--ink)' stroke-width='1.5' vector-effect='non-scaling-stroke'/>\
+        </svg></td><td>{r_hat:.3}</td></tr>",
         value.median / scale, value.low / scale, value.high / scale).unwrap();
 }
 
@@ -715,17 +881,44 @@ fn posterior(html: &mut String, data: &Dataset, fit: &Fit) {
     }
     html.push_str("<table aria-label='Posterior credible intervals and convergence'><thead><tr>\
         <th scope='col'>Parameter</th><th scope='col'>Median</th><th scope='col'>16–84%</th><th scope='col'>R̂</th></tr></thead><tbody>");
-    interval(html, "Mass", p.mass_solar, scale, 3, p.r_hat[0]);
-    interval(html, "Spin", p.spin, 1., 3, p.r_hat[1]);
-    interval(html, "Tilt (°)", p.inclination_deg, 1., 1, p.r_hat[2]);
-    write!(html, "</tbody></table><p class='radio-note'>Mass in {unit} M⊙. Tilt is the disk inclination. \
-        R̂ near 1 indicates agreement between chains.</p>\
-        <p class='radio-note'>Reduced χ² {:.3} · {:.1}% acceptance · 4 chains × {} draws · seed {SAMPLER_SEED}</p>",
-        p.reduced_chi2, p.acceptance * 100., fit.draws).unwrap();
-    if data.injection.is_some() {
-        let truth = data.settings.source;
-        write!(html, "<p class='radio-note'>Injected for comparison only: {} M⊙, spin {:.3}, inclination {:.1}°.</p>",
+    let nominal = data.obs.target.mass_scale();
+    interval(
+        html,
+        "Mass",
+        p.mass_solar,
+        scale,
+        3,
+        p.r_hat[0],
+        [0.7 * nominal, 1.3 * nominal],
+    );
+    interval(html, "Spin", p.spin, 1., 3, p.r_hat[1], [-0.9, 0.9]);
+    interval(
+        html,
+        "Tilt (°)",
+        p.inclination_deg,
+        1.,
+        1,
+        p.r_hat[2],
+        [15., 85.],
+    );
+    let draws = p.samples.len();
+    write!(html, "</tbody></table><dl class='fit-stats'>\
+        <div><dt>Reduced χ²</dt><dd>{:.3}</dd></div>\
+        <div><dt>Acceptance</dt><dd>{:.1}%</dd></div>\
+        <div><dt>Draws</dt><dd>{draws}</dd></div></dl>\
+        <p class='radio-note'>{} chains × {} draws after {} warmup steps each · Sampler seed {SAMPLER_SEED}</p>\
+        <p class='radio-note'>Mass in {unit} M⊙. Tilt is the disk inclination. \
+        Bars show the 16–84% interval and the tall tick marks the median. ",
+        p.reduced_chi2, p.acceptance * 100., draws / fit.draws, fit.draws, fit.warmup).unwrap();
+    prior_bounds(html, data.obs.target);
+    html.push_str("Each track spans its prior bounds.</p>");
+    if let Some((settings, _)) = data.simulation() {
+        let truth = settings.source;
+        write!(html, "<p class='radio-note'>R̂ near 1 indicates chain agreement, not recovery of the simulated source. \
+            Injected for comparison only: {} M⊙, spin {:.3}, inclination {:.1}°.</p>",
             compact_mass(truth.mass_solar, data.obs.target), truth.spin, truth.inclination_deg).unwrap();
+    } else {
+        html.push_str("<p class='radio-note'>R̂ near 1 indicates chain agreement. The data may still constrain the parameters weakly.</p>");
     }
     html.push_str("</div></div><div class='radio-plots'>");
     figure(
@@ -851,13 +1044,23 @@ pub(crate) fn panel(s: &State) -> String {
             let label = n.to_string();
             choice(&mut html, "radio_draws", &label, &label, view.draws == n);
         }
-        html.push_str("</div><p class='radio-note'>Draws per chain after warmup.</p></section>");
+        write!(
+            html,
+            "</div><p class='radio-note'>{} draws per chain after warmup.</p></section>",
+            view.draws
+        )
+        .unwrap();
     } else {
         html.push_str("<section><h3>Reconstruction</h3>");
         clean.write(&mut html);
         html.push_str("</section>");
     }
-    let (simulation, external) = if imported() {
+    let imported = LAB.with_borrow_mut(|lab| {
+        let imported = lab.active_file().is_some();
+        lab.panel_pending = imported || lab.file_error.is_some();
+        imported
+    });
+    let (simulation, external) = if imported {
         (" hidden", "")
     } else {
         ("", " hidden")
@@ -865,6 +1068,7 @@ pub(crate) fn panel(s: &State) -> String {
     write!(
         html,
         "<section id='radio-external'{external}><h3>Local observation</h3>\
+        <p>Active file: <bdi id='radio-active-file'></bdi></p>\
         <p class='radio-note'>The file stays in this tab. Export its JSON to keep a copy.</p>\
         <button type='button' data-action='radio-reset'>Return to simulation</button></section>\
         <section id='radio-source'{simulation}><h3>Simulated source</h3>\
@@ -895,7 +1099,8 @@ pub(crate) fn panel(s: &State) -> String {
         <div class='radio-choices' role='group' aria-label='Frequency'>"
     )
     .unwrap();
-    for frequency in [86, 230, 345] {
+    let frequencies = [86, 230, 345];
+    for frequency in frequencies {
         choice(
             &mut html,
             "radio_frequency",
@@ -905,12 +1110,24 @@ pub(crate) fn panel(s: &State) -> String {
         );
     }
     html.push_str("</div>");
+    if !frequencies
+        .into_iter()
+        .any(|n| f64::from(n) == r.frequency_ghz)
+    {
+        write!(
+            html,
+            "<p class='radio-note'>Selected frequency: {} GHz</p>",
+            r.frequency_ghz
+        )
+        .unwrap();
+    }
     hours.write(&mut html);
     sigma.write(&mut html);
     write!(html, "<label class='radio-field'>Noise seed<input type='number' inputmode='numeric' data-key='radio_seed' \
         min='0' max='{}' step='1' value='{}'></label></section>\
-        <section id='radio-stations'{simulation}><h3>Stations</h3>\
-        <div class='radio-stations' role='group' aria-label='Active stations'>", u32::MAX, r.seed).unwrap();
+        <section id='radio-stations'{simulation}><h3>Stations · {} of {} enabled</h3>\
+        <div class='radio-stations' role='group' aria-label='Active stations'>",
+        u32::MAX, r.seed, r.stations.count_ones(), array::STATIONS.len()).unwrap();
     for (i, name) in array::STATIONS.iter().enumerate() {
         choice(
             &mut html,
@@ -922,7 +1139,8 @@ pub(crate) fn panel(s: &State) -> String {
     }
     html.push_str("</div><button type='button' data-action='set' data-key='radio_reset' data-value='1'>Reset array</button></section>\
         <section><h3>Import visibilities</h3><label class='radio-file'>Observation JSON\
-        <input id='radio-file' type='file' accept='.json,application/json' aria-describedby='radio-file-help'></label>\
+        <input id='radio-file' type='file' accept='.json,application/json' aria-describedby='radio-file-help radio-file-error'></label>\
+        <p class='radio-error' id='radio-file-error' hidden></p>\
         <p class='radio-note' id='radio-file-help'>Up to 1 MiB. Use calibrated real and imaginary fluxes in the Horizon observation format.</p></section></div>");
     html
 }

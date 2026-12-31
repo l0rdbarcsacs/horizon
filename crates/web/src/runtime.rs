@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 
 use horizon_optics::{
     light::{radiance, tonemap},
@@ -6,14 +6,14 @@ use horizon_optics::{
     transfer::transfer,
     Params, Vec2, Vec4,
 };
-use wasm_bindgen::{Clamped, JsCast};
+use wasm_bindgen::{closure::Closure, Clamped, JsCast, UnwrapThrowExt};
 use web_sys::{
     CanvasRenderingContext2d, Element, HtmlCanvasElement, ImageData, Performance, UrlSearchParams,
     Window,
 };
 
 use crate::{
-    gpu::{self, same_display, same_geometry, same_light, same_transfer_time},
+    gpu::{self, same_camera, same_display, same_geometry, same_light, same_transfer_time},
     quality::{Device, Scaler, Viewport},
     state::State,
 };
@@ -37,6 +37,61 @@ enum Backend {
     Unavailable,
 }
 
+const SUBMISSION_TIMEOUT_MS: f64 = 5_000.0;
+
+enum Next {
+    Idle,
+    Frame,
+    Wake(f64),
+}
+
+// One cancellable alarm per runtime, allocated only when needed. A timer
+// wakes the controller; only draw can decide whether the deadline still
+// applies (new input, completion and tab visibility can all race the timer).
+struct Alarm {
+    id: Rc<Cell<Option<i32>>>,
+    deadline: f64,
+    callback: Closure<dyn Fn()>,
+}
+
+impl Alarm {
+    fn new() -> Self {
+        let id = Rc::new(Cell::new(None));
+        let active = id.clone();
+        let callback = Closure::new(move || {
+            active.set(None);
+            crate::controller::request_frame();
+        });
+        Self {
+            id,
+            deadline: 0.,
+            callback,
+        }
+    }
+
+    fn cancel(&self, window: &Window) {
+        if let Some(id) = self.id.take() {
+            window.clear_timeout_with_handle(id);
+        }
+    }
+
+    fn arm(&mut self, window: &Window, now: f64, deadline: f64) {
+        if self.id.get().is_some() && self.deadline == deadline {
+            return;
+        }
+        self.cancel(window);
+        self.deadline = deadline;
+        self.id.set(Some(
+            window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(
+                    self.callback.as_ref().unchecked_ref(),
+                    (deadline - now).ceil() as i32,
+                )
+                .unwrap_throw(),
+        ));
+    }
+}
+
 pub struct Runtime {
     window: Window,
     stage: Element,
@@ -45,6 +100,18 @@ pub struct Runtime {
     previous: Option<Params>,
     scaler: Scaler,
     pending: bool,
+    refining: bool,
+    submitted: bool,
+    alarm: Option<Alarm>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(alarm) = &self.alarm {
+            alarm.cancel(&self.window);
+        }
+        self.set_refining(false);
+    }
 }
 
 pub async fn new() -> Runtime {
@@ -79,6 +146,7 @@ pub async fn new() -> Runtime {
             Engine::Cpu => "cpu",
         };
         let _ = fresh.set_attribute("data-engine", label);
+        let _ = fresh.set_attribute("data-refining", "false");
         canvas
             .replace_with_with_node_1(&fresh)
             .expect("replace #sky");
@@ -118,6 +186,9 @@ pub async fn new() -> Runtime {
         previous: None,
         scaler: Scaler::new(device),
         pending: true,
+        refining: false,
+        submitted: false,
+        alarm: None,
     }
 }
 
@@ -138,18 +209,62 @@ impl Runtime {
         self.pending
     }
 
-    pub fn draw(&mut self, s: &State, now_ms: f64) -> Result<(), String> {
-        let width = self.stage.client_width();
-        let height = self.stage.client_height();
-        if width <= 0 || height <= 0 {
-            self.pending = false;
-            return Ok(());
+    pub(crate) fn submitted(&self) -> bool {
+        self.submitted
+    }
+
+    fn set_refining(&mut self, active: bool) {
+        if self.refining != active {
+            self.refining = active;
+            let _ = self
+                .canvas
+                .set_attribute("data-refining", if active { "true" } else { "false" });
         }
-        let mut p = s.optics(width as u32, height as u32);
+    }
+
+    pub fn draw(&mut self, s: &State, now_ms: f64) -> Result<(), String> {
         let echoes = s.mode == "echoes";
         let map = echoes && s.echo_view == 0;
         // The flash moves on an overlay, not in the static observer sky.
         let playback = s.playing && !echoes;
+        self.submitted = false;
+        let next = self.render(s, now_ms, playback, map);
+        self.pending = matches!(next, Ok(Next::Frame));
+        if let Ok(Next::Wake(deadline)) = next {
+            self.alarm
+                .get_or_insert_with(Alarm::new)
+                .arm(&self.window, now_ms, deadline);
+        } else if let Some(alarm) = &self.alarm {
+            alarm.cancel(&self.window);
+        }
+        self.set_refining(!playback && !map && matches!(next, Ok(Next::Frame | Next::Wake(_))));
+        next.map(|_| ())
+    }
+
+    fn render(
+        &mut self,
+        s: &State,
+        now_ms: f64,
+        playback: bool,
+        map: bool,
+    ) -> Result<Next, String> {
+        // Keep the last frame intact while software WebGPU is busy. The
+        // completion callback will request a new frame with the latest state.
+        if matches!(&self.backend, Backend::Gpu(renderer, _) if renderer.waiting()) {
+            let deadline = self.scaler.last_ms + SUBMISSION_TIMEOUT_MS;
+            if now_ms >= deadline {
+                FIRST_AVAILABLE.set(Engine::WebGl);
+                return Err("Software WebGPU submission timed out".into());
+            }
+            return Ok(Next::Wake(deadline));
+        }
+        let width = self.stage.client_width();
+        let height = self.stage.client_height();
+        if width <= 0 || height <= 0 {
+            self.scaler.unmeasured();
+            return Ok(Next::Idle);
+        }
+        let mut p = s.optics(width as u32, height as u32);
         let mut view = Viewport {
             width: width as u32,
             height: height as u32,
@@ -162,46 +277,63 @@ impl Runtime {
         let quality = s.quality.min(2) as usize;
         match &mut self.backend {
             Backend::Gpu(renderer, engine) => {
-                // Do not resize away the last presented frame or enqueue another
-                // expensive ray map while a software submission is outstanding.
-                if renderer.waiting() {
-                    if now_ms - self.scaler.last_ms > 5_000.0 {
-                        FIRST_AVAILABLE.set(Engine::WebGl);
-                        return Err("Software WebGPU submission timed out".into());
-                    }
-                    self.pending = true;
-                    return Ok(());
-                }
-                // Compare the optical inputs on the CSS grid, before adaptive
-                // sizing. A resolution change must not look like camera motion.
+                // Distinguish camera and light changes from layout on the
+                // CSS grid, before substituting the adaptive source size.
                 let previous = self.previous.replace(p);
-                let changed = previous.is_some_and(|old| !same_geometry(&old, &p));
+                let changed = previous.as_ref().is_some_and(|old| !same_camera(old, &p));
+                let still = !changed && previous.as_ref().is_some_and(|old| same_light(old, &p));
                 // The opaque trajectory map covers the canvas. Prime just one
                 // observer preview for the switch to sky, keeping any better
                 // image already presented. Still service loss and timeouts.
                 if map {
-                    if !changed
-                        && previous.is_some_and(|old| same_light(&old, &p))
-                        && renderer.has_frame()
-                    {
-                        self.pending = false;
-                        return Ok(());
+                    if still && renderer.has_frame() {
+                        self.scaler.unmeasured();
+                        return Ok(Next::Idle);
                     }
                     view.max_dimension = view.max_dimension.min(256);
                 }
-                let (w, h) = self.scaler.size(view, quality, now_ms, changed, playback);
+                let size @ (w, h) = self.scaler.size(view, quality, now_ms, changed, playback);
+                if !renderer.configured(size) {
+                    if still && self.scaler.coalescing() && renderer.has_frame() {
+                        return Ok(Next::Frame);
+                    }
+                    resize(&self.canvas, w, h);
+                }
+                let settle = if still && !playback && !map {
+                    self.scaler.settle_at(quality, size)
+                } else {
+                    None
+                };
                 p.view.x = w as f32;
                 p.view.y = h as f32;
-                resize(&self.canvas, w, h);
-                if let Err(reason) = renderer.draw(&p, s.perf.gpu_sink()) {
-                    FIRST_AVAILABLE.set(match engine {
-                        Engine::WebGpu => Engine::WebGl,
-                        _ => Engine::Cpu,
-                    });
-                    return Err(reason);
+                self.submitted = renderer
+                    .draw(&p, s.perf.gpu_sink(), !map && settle.is_none())
+                    .inspect_err(|_| {
+                        FIRST_AVAILABLE.set(match engine {
+                            Engine::WebGpu => Engine::WebGl,
+                            _ => Engine::Cpu,
+                        });
+                    })?;
+                if !self.submitted || still || map {
+                    self.scaler.unmeasured();
                 }
-                self.pending =
-                    self.scaler.refining() || renderer.waiting() || renderer.needs_frame();
+                if renderer.waiting() {
+                    return Ok(Next::Wake(now_ms + SUBMISSION_TIMEOUT_MS));
+                }
+                if !self.submitted {
+                    if renderer.needs_frame() && !renderer.has_frame() {
+                        return Ok(Next::Frame);
+                    }
+                    if let Some(deadline) = settle {
+                        return Ok(Next::Wake(deadline));
+                    }
+                    return Ok(Next::Idle);
+                }
+                Ok(if !map && renderer.needs_frame() {
+                    Next::Frame
+                } else {
+                    Next::Idle
+                })
             }
             Backend::Cpu(cpu) => {
                 // Keep the playback map available for scrubbing and resume.
@@ -209,15 +341,19 @@ impl Runtime {
                 p.view.x = w as f32;
                 p.view.y = h as f32;
                 if map && cpu.preview_ready(&p) {
-                    self.pending = false;
-                    return Ok(());
+                    return Ok(Next::Idle);
                 }
                 let still = (!playback && !map).then(|| view.cpu_still_size(quality));
-                self.pending = cpu.draw(&self.canvas, p, still)?;
+                let update = cpu.draw(&self.canvas, p, still)?;
+                self.submitted = update != CpuUpdate::Cached;
+                Ok(if update == CpuUpdate::Pending {
+                    Next::Frame
+                } else {
+                    Next::Idle
+                })
             }
-            Backend::Unavailable => self.pending = false,
+            Backend::Unavailable => Ok(Next::Idle),
         }
-        Ok(())
     }
 }
 
@@ -234,6 +370,13 @@ fn resize(canvas: &HtmlCanvasElement, width: u32, height: u32) {
 // with only a handful of samples across the entire shadow.
 const PREVIEW_RAYS: f32 = 3_072.0;
 const SLICE_MS: f64 = 7.0;
+
+#[derive(PartialEq, Eq)]
+enum CpuUpdate {
+    Cached,
+    Pending,
+    Presented,
+}
 
 struct Cpu {
     context: CanvasRenderingContext2d,
@@ -294,13 +437,15 @@ impl Cpu {
         canvas: &HtmlCanvasElement,
         mut p: Params,
         still: Option<(u32, u32)>,
-    ) -> Result<bool, String> {
+    ) -> Result<CpuUpdate, String> {
         let deadline = self.clock.now() + SLICE_MS;
-        let pending = self.draw_map(canvas, p, deadline, still.is_some())?;
+        let update = self.draw_map(canvas, p, deadline, still.is_some())?;
         let playback_size = (p.view.x as u32, p.view.y as u32);
-        let Some((w, h)) = still.filter(|&size| !pending && size != playback_size) else {
+        let Some((w, h)) =
+            still.filter(|&size| update != CpuUpdate::Pending && size != playback_size)
+        else {
             self.still = None;
-            return Ok(pending);
+            return Ok(update);
         };
 
         // Only trace the extra still rays once the playback image is current.
@@ -320,12 +465,12 @@ impl Cpu {
         }
         let mut cursor = self.still_rgba.len() / 4;
         if cursor == count {
-            return Ok(false);
+            return Ok(update);
         }
         let uv = image_plane(&p, cols, rows);
         while cursor < count {
             if self.clock.now() >= deadline {
-                return Ok(true);
+                return Ok(CpuUpdate::Pending);
             }
             let end = (cursor + 16).min(count);
             for i in cursor..end {
@@ -336,7 +481,7 @@ impl Cpu {
         }
         resize(canvas, w, h);
         upload(&self.context, &self.still_rgba, cols)?;
-        Ok(false)
+        Ok(CpuUpdate::Presented)
     }
 
     fn draw_map(
@@ -345,7 +490,7 @@ impl Cpu {
         p: Params,
         deadline: f64,
         paused: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<CpuUpdate, String> {
         // On pause or seek, don't finish a long sweep of outdated plasma
         // before showing the requested instant. Playback advances at sweep
         // boundaries instead, even if every animation tick changes time.
@@ -368,7 +513,7 @@ impl Cpu {
             if !self.building {
                 let previous = self.frozen.as_ref().expect("completed CPU frame");
                 if same_light(previous, &p) {
-                    return Ok(false);
+                    return Ok(CpuUpdate::Cached);
                 }
                 self.building = !same_transfer_time(previous, &p);
                 self.disk_only = same_display(previous, &p);
@@ -437,7 +582,7 @@ impl Cpu {
         // preview to the final map. A resize must not erase the last good
         // view while the next frame is still in flight.
         if self.cursor < count {
-            return Ok(true);
+            return Ok(CpuUpdate::Pending);
         }
         // Report the actual source grid to the HUD and benchmark; don't
         // stretch a coarse pass into a full-sized intermediate canvas.
@@ -449,7 +594,13 @@ impl Cpu {
             self.stride = self.stride.div_ceil(2);
         }
         self.cursor = 0;
-        Ok(self.building || (changed && preview_in_flight) || !same_light(&frame, &p))
+        Ok(
+            if self.building || (changed && preview_in_flight) || !same_light(&frame, &p) {
+                CpuUpdate::Pending
+            } else {
+                CpuUpdate::Presented
+            },
+        )
     }
 }
 
